@@ -4499,6 +4499,9 @@ func FuzzSegment(f *testing.F) {
 		{0, 0x80, 0, false, 0, []byte("hello")},
 		{0, 0x80, 0, false, 7, long},
 		{0, 0x80, 6, true, 255, escapes},
+		{0, 0x81, 2, false, 255, long},
+		{0, 0x83, 6, true, 255, long},
+		{1, 0x82, 2, true, 0, emoji},
 		{1, 0x82, 1, false, 0, emoji},
 		{2, 0x81, 130, false, 0, long},
 		{3, 0x82, 128, true, 0, emoji},
@@ -4571,26 +4574,35 @@ func FuzzSegment(f *testing.F) {
 				c.UDH = append(append(tpdu.UserDataHeader{}, tmpl.UDH...), ie)
 				bs := c.UDBlockSize()
 				require.Greater(t, len(msg), tmpl.UDBlockSize())
-				// a segment must hold the longest character, which is an
-				// escape sequence or a surrogate pair only if the message
-				// has one, and may then be a unit short of the room.
-				unit, shrink := 1, 0
+				// The first segment must hold the first character. The
+				// continuations have only the concatenation IE and can
+				// lose one unit at a character boundary.
+				c.UDH = tpdu.UserDataHeader{ie}
+				next := c.UDBlockSize()
+				first, shrink := 1, 0
 				if sevenBit && bytes.IndexByte(msg, 0x1b) >= 0 {
-					unit, shrink = 2, 1
+					shrink = 1
+					if msg[0] == 0x1b {
+						first = 2
+					}
 				}
 				if ucs {
-					unit = 2
+					first = 2
 					for i := 0; i+1 < len(msg); i += 2 {
 						if msg[i]&0xfc == 0xd8 {
-							unit, shrink = 4, 2
+							shrink = 2
+							if i == 0 {
+								first = 4
+							}
+							break
 						}
 					}
 				}
 				if errors.Is(err, tpdu.ErrOverlength) {
-					require.Less(t, bs, unit)
+					require.Less(t, bs, first)
 				} else {
-					require.GreaterOrEqual(t, bs, unit)
-					require.Greater(t, len(msg), 255*(bs-shrink))
+					require.GreaterOrEqual(t, bs, first)
+					require.Greater(t, len(msg), max(first, bs-shrink)+254*(next-shrink))
 				}
 			default:
 				t.Fatalf("unexpected error %v", err)
@@ -4628,7 +4640,13 @@ func FuzzSegment(f *testing.F) {
 				require.Equal(t, tudh, p.UDH)
 				continue
 			}
-			require.Len(t, p.UDH, len(tudh)+1)
+			// The only template IE generated here is 0x70. Continuations
+			// omit it (3GPP TS 23.040 Section 9.2.3.24.7).
+			if i > 0 {
+				require.Len(t, p.UDH, 1)
+			} else {
+				require.Len(t, p.UDH, len(tudh)+1)
+			}
 			// an IE with no data may be nil or empty
 			want, err := p.UDH.MarshalBinary()
 			require.NoError(t, err)
@@ -4701,7 +4719,7 @@ func TestSegmentMinimalRoom(t *testing.T) {
 		d, err := tpdu.NewSubmit(tpdu.WithDA(tpdu.NewAddress(tpdu.FromNumber("123"))))
 		require.NoError(t, err)
 		d.SetDCS(byte(dcs))
-		d.SetUDH(tpdu.UserDataHeader{{ID: 0x70, Data: make([]byte, head)}})
+		d.SetUDH(tpdu.UserDataHeader{{ID: 0x80, Data: make([]byte, head)}})
 		return *d
 	}
 	patterns := []struct {
