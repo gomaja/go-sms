@@ -143,6 +143,33 @@ func (udh *UserDataHeader) UnmarshalBinary(src []byte) (int, error) {
 	return udh.unmarshalBinary(src, nil)
 }
 
+// ParseUserDataAssumingHeader splits a binary TP-UD, starting at TP-UDHL,
+// into its header and payload. Use it when a UICC Response Packet is
+// expected even though TP-UDHI is clear (3GPP TS 31.115 Section 4.1).
+// It does not identify a Response Packet or interpret its contents.
+//
+// The header must be complete and its IEs must exactly fill it. An empty
+// header (UDHL zero) is valid. An SMS-DELIVER-REPORT can carry up to 159
+// octets for RP-ACK and 158 for RP-ERROR (3GPP TS 23.040 Section 9.2.2.1a).
+// Without the enclosing TPDU this function enforces only the 159-octet
+// limit. The payload shares ud with its capacity limited to its length.
+// Both results are nil on error.
+func ParseUserDataAssumingHeader(ud []byte) (UserDataHeader, UserData, error) {
+	if len(ud) > maxDeliverReportUD {
+		return nil, nil, NewDecodeError("ud", 0, ErrOverlength)
+	}
+	var h UserDataHeader
+	n, err := h.UnmarshalBinary(ud)
+	if err != nil {
+		return nil, nil, NewDecodeError("udh", 0, err)
+	}
+	if n > 1 && len(h) == 0 {
+		// UnmarshalBinary ignored a malformed UDH (3GPP TS 23.040 Section 9.2.3.24).
+		return nil, nil, NewDecodeError("udh", 0, ErrInvalid)
+	}
+	return h, ud[n:len(ud):len(ud)], nil
+}
+
 func (udh *UserDataHeader) unmarshalBinary(src []byte, r *decodeRecorder) (int, error) {
 	if len(src) < 1 {
 		return 0, NewDecodeError("udhl", 0, ErrUnderflow)
@@ -667,7 +694,36 @@ const (
 	// IEINationalLanguageLockingShift identifies the National Language
 	// Locking Shift IE, as defined in 3GPP TS 23.040 Section 9.2.3.24.16.
 	IEINationalLanguageLockingShift byte = 0x25
+
+	// 3GPP TS 23.040 Section 9.2.3.24.7 and TS 31.115 Section 4.1
+	// reserve this range for (U)SIM Toolkit Security Headers.
+	IEISIMToolkitSecurityHeaderMin byte = 0x70
+	IEISIMToolkitSecurityHeaderMax byte = 0x7f
+
+	// IEICommandPacket identifies the Command Packet (3GPP TS 31.115 Section 4.2).
+	IEICommandPacket byte = 0x70
+
+	// IEIResponsePacket identifies the Response Packet (3GPP TS 31.115 Section 4.4).
+	IEIResponsePacket byte = 0x71
 )
+
+// IsToolkitSecurityHeader reports whether id is in the (U)SIM Toolkit
+// Security Header range, including reserved and proprietary identifiers
+// (3GPP TS 31.115 Section 4.1).
+func IsToolkitSecurityHeader(id byte) bool {
+	return id >= IEISIMToolkitSecurityHeaderMin && id <= IEISIMToolkitSecurityHeaderMax
+}
+
+// continuationHeader removes the Toolkit IEs that only the first segment
+// carries (3GPP TS 23.040 Section 9.2.3.24.7 and 3GPP TS 31.115 Sections
+// 4.3 and 4.5). The template and its backing array are not changed.
+func (udh UserDataHeader) continuationHeader() UserDataHeader {
+	toolkit := func(ie InformationElement) bool { return IsToolkitSecurityHeader(ie.ID) }
+	if !slices.ContainsFunc(udh, toolkit) {
+		return udh
+	}
+	return slices.DeleteFunc(slices.Clone(udh), toolkit)
+}
 
 // EncodeUserData converts a UTF8 message into corresponding TPDU User Data.
 //

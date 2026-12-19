@@ -103,6 +103,12 @@ const (
 
 	// DcsUCS2Data is a DCS indicating UCS2 data
 	DcsUCS2Data DCS = 0x08
+
+	// DcsUSIMDataDownload selects 8-bit data and Class 2 (U)SIM-specific
+	// in coding group 1111 (3GPP TS 23.038 Section 4). For PIDUSIMDataDownload,
+	// 3GPP TS 23.040 Section 9.2.3.9 requires Class 2 and notes that an ME
+	// predating Release 5 may accept only the 8-bit codings 0xf6 and 0x16.
+	DcsUSIMDataDownload DCS = 0xf6
 )
 
 // MessageClass indicates the class of the message as specified in 3GPP TS

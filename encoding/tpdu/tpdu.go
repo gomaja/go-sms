@@ -11,6 +11,25 @@ import (
 	"github.com/gomaja/go-sms/encoding/gsm7"
 )
 
+// TP-PID values for download and depersonalization messages
+// (3GPP TS 23.040 Section 9.2.3.9, bits 7..6 set to 01).
+const (
+	PIDMEDownload          byte = 0x7d
+	PIDMEDePersonalization byte = 0x7e
+	PIDUSIMDataDownload    byte = 0x7f
+)
+
+// TP-FCS values for MS and (U)SIM failures in an SMS-DELIVER-REPORT
+// (3GPP TS 23.040 Section 9.2.3.22).
+const (
+	FCSUSIMSMSStorageFull           byte = 0xd0
+	FCSNoSMSStorageCapabilityInUSIM byte = 0xd1
+	FCSErrorInMS                    byte = 0xd2
+	FCSMemoryCapacityExceeded       byte = 0xd3
+	FCSUSIMToolkitBusy              byte = 0xd4
+	FCSUSIMDataDownloadError        byte = 0xd5
+)
+
 // TPDU represents all SMS TPDUs.
 type TPDU struct {
 	// Direction indicates whether the TPDU is mobile originated (MO) or
@@ -211,6 +230,13 @@ func NewDeliver(options ...Option) (*TPDU, error) {
 	return New(options...)
 }
 
+// NewDeliverReport creates an SMS-DELIVER-REPORT for RP-ACK. Pass RPError
+// and set FCS for a negative acknowledgement (3GPP TS 23.040 Section 9.2.2.1a).
+func NewDeliverReport(options ...Option) (*TPDU, error) {
+	options = append([]Option{SmsDeliverReport}, options...)
+	return New(options...)
+}
+
 // NewSubmit creates a new TPDU of type SmsSubmit.
 func NewSubmit(options ...Option) (*TPDU, error) {
 	options = append([]Option{SmsSubmit}, options...)
@@ -301,7 +327,11 @@ type SegmentationOption func(*segmentationConfig)
 // results in a single TPDU. A longer message is split into segments, whose
 // UDH is that of the template extended by a concatenation IE, as defined in
 // 3GPP TS 23.040 Section 9.2.3.24.1, or 9.2.3.24.8 With16BitConcatRef. The
-// template UDH must not contain a concatenation IE (ID 0 or 8) or the
+// first segment carries any (U)SIM Toolkit Security Header IEs after
+// the concatenation IE. Subsequent segments omit them regardless of
+// the coding (3GPP TS 23.040 Section 9.2.3.24.7).
+//
+// The template UDH must not contain a concatenation IE (ID 0 or 8) or the
 // resulting TPDUs will be non-conformant. The segments do not split an escape
 // sequence, as required by Section 9.2.3.24.1: "A character represented by an
 // escape-sequence shall not be split in the middle", nor a UCS2 character or
@@ -375,17 +405,33 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 	if st != SmsSubmit && st != SmsDeliver {
 		return nil, NewEncodeError(st.String(), NewEncodeError("ud", ErrOverlength))
 	}
-	// the room left by the template UDH, which may be none, and the
-	// concatenation IE.
-	udho := udhOctets(t.UDH)
-	if udho == 0 {
-		udho = 1
+	// Every segment has a UDHL and a concatenation IE.
+	overhead := 1 + cfg.ief(0, 0, 0).marshalledLen()
+	bs = t.blockSize(overhead + t.UDH.UDHL())
+	rest := t.UDH.continuationHeader()
+	toolkit := len(rest) != len(t.UDH)
+	next := bs
+	if toolkit {
+		next = t.blockSize(overhead + rest.UDHL())
 	}
-	bs = t.blockSize(udho + cfg.ief(0, 0, 0).marshalledLen())
-	if bs < minBlockSize(msg, coding) {
+	if bs < 1 || next < minBlockSize(msg, coding) {
 		return nil, NewEncodeError("udh", ErrOverlength)
 	}
-	chunks := chunk(msg, coding, bs)
+	var chunks [][]byte
+	if toolkit {
+		// A character that straddles the first boundary starts the
+		// second segment, which has room for the larger block size.
+		n := chunkLen(msg[:bs], coding)
+		if n == 0 {
+			return nil, NewEncodeError("udh", ErrOverlength)
+		}
+		if len(msg) > n+(maxSegments-1)*next {
+			return nil, NewEncodeError("sm", ErrTooManySegments)
+		}
+		chunks = append([][]byte{msg[:n:n]}, chunk(msg[n:], coding, next)...)
+	} else {
+		chunks = chunk(msg, coding, bs)
+	}
 	count := len(chunks)
 	// 3GPP TS 23.040 Sections 9.2.3.24.1 and 9.2.3.24.8: the total number of
 	// short messages is an octet, "in the range 0 to 255", and a total of 0
@@ -407,9 +453,20 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 		default:
 			p.MR = t.MR + byte(i)
 		}
-		udh := make(UserDataHeader, 0, len(t.UDH)+1)
-		udh = append(udh, t.UDH...)
-		udh = append(udh, cfg.ief(concatRef, count, i+1))
+		header := t.UDH
+		if i > 0 {
+			header = rest
+		}
+		concat := cfg.ief(concatRef, count, i+1)
+		udh := make(UserDataHeader, 0, len(header)+1)
+		if toolkit {
+			// 3GPP TS 31.115 Sections 4.3 and 4.5 show this order.
+			udh = append(udh, concat)
+			udh = append(udh, header...)
+		} else {
+			udh = append(udh, header...)
+			udh = append(udh, concat)
+		}
 		p.SetUDH(udh)
 		p.UD = chunks[i]
 		pdus[i] = p
@@ -699,7 +756,7 @@ func (t *TPDU) maxUDOctets() int {
 	case SmsSubmit, SmsDeliver:
 		return MaxUDL
 	case SmsDeliverReport, SmsSubmitReport:
-		limit = 159
+		limit = maxDeliverReportUD
 		prefix = 3 + len(t.PIExt) // first octet, TP-PI and TP-UDL
 		if t.SmsType() == SmsSubmitReport {
 			limit = 152
@@ -1818,6 +1875,10 @@ func (t *TPDU) encodeUserData() (b []byte, err error) {
 // Note that for 7bit encoding this can result in up to 160 septets.
 const MaxUDL = 140
 
+// An SMS-DELIVER-REPORT for RP-ACK has the largest TP-UD of any TPDU
+// (3GPP TS 23.040 Section 9.2.2.1a).
+const maxDeliverReportUD = 159
+
 // MessageType identifies the type of TPDU encoded in a binary stream, as
 // defined in 3GPP TS 23.040 Section 9.2.3.1.
 // Note that the direction of the TPDU must also be known to determine how to
@@ -2094,15 +2155,32 @@ func chunk(msg []byte, alpha Alphabet, bs int) [][]byte {
 	}
 }
 
+// chunkLen returns the usable length of a non-final block that starts on
+// a character boundary (3GPP TS 23.040 Sections 9.2.3.24.1 and 9.2.3.24.8).
+// A UCS2 block contains a whole number of 16-bit units.
+func chunkLen(block []byte, coding Alphabet) int {
+	n := len(block)
+	switch coding {
+	case Alpha7Bit:
+		// ESC ESC is itself an escape sequence (3GPP TS 23.038 Section
+		// 6.2.1.1). Only an odd trailing run leaves an unpaired ESC.
+		i := n
+		for i > 0 && block[i-1] == esc {
+			i--
+		}
+		if (n-i)%2 != 0 {
+			return n - 1
+		}
+	case AlphaUCS2:
+		if r := binary.BigEndian.Uint16(block[n-2:]); surrHighStart <= r && r < surrLowStart {
+			return n - 2
+		}
+	}
+	return n
+}
+
 // chunk7Bit splits a GSM7 message into chunks that are not larger than bs,
 // which must be at least 2 if the message has an escape, and at least 1.
-//
-// Escape sequences are not split across blocks, so the resulting blocks may
-// be one septet shorter than bs. An escape followed by an escape is itself an
-// escape sequence, as 3GPP TS 23.038 Section 6.2.1.1 reserves it "for the
-// extension to another extension table", so the escapes of a run pair up
-// from its start, and a chunk that ends with an odd number of escapes ends
-// with the first septet of a sequence.
 func chunk7Bit(msg []byte, bs int) [][]byte {
 	if len(msg) == 0 {
 		return nil
@@ -2111,14 +2189,8 @@ func chunk7Bit(msg []byte, bs int) [][]byte {
 	bstart := 0
 	for len(msg)-bstart > bs {
 		bend := bstart + bs
-		// Each chunk starts at the start of a character, so the escapes
-		// at its end pair up from the first of the run in the chunk.
-		n := 0
-		for i := bend - 1; i >= bstart && msg[i] == esc; i-- {
-			n++
-		}
-		if n%2 == 1 && bend-1 > bstart {
-			bend--
+		if bs > 1 {
+			bend = bstart + chunkLen(msg[bstart:bend], Alpha7Bit)
 		}
 		chunks = append(chunks, msg[bstart:bend:bend])
 		bstart = bend
@@ -2170,10 +2242,8 @@ func chunkUCS2(msg []byte, bs int) [][]byte {
 	bstart := 0
 	for len(msg)-bstart > bs {
 		bend := bstart + bs
-		// check last uint16 is a high surrogate, if so then leave for later
-		r := binary.BigEndian.Uint16(msg[bend-2 : bend])
-		if surrHighStart <= r && r < surrLowStart && bend-2 > bstart {
-			bend -= 2
+		if bs > 2 {
+			bend = bstart + chunkLen(msg[bstart:bend], AlphaUCS2)
 		}
 		chunks = append(chunks, msg[bstart:bend:bend])
 		bstart = bend
