@@ -4474,7 +4474,7 @@ func segmentTemplate(typ, coding, udhLen, mr byte) tpdu.TPDU {
 	case 1:
 		t.UDH = tpdu.UserDataHeader{}
 	default:
-		t.UDH = tpdu.UserDataHeader{{ID: 0x70, Data: bytes.Repeat([]byte{udhLen}, int(udhLen)-2)}}
+		t.UDH = tpdu.UserDataHeader{{ID: 0x80, Data: bytes.Repeat([]byte{udhLen}, int(udhLen)-2)}}
 	}
 	return t
 }
@@ -4574,35 +4574,27 @@ func FuzzSegment(f *testing.F) {
 				c.UDH = append(append(tpdu.UserDataHeader{}, tmpl.UDH...), ie)
 				bs := c.UDBlockSize()
 				require.Greater(t, len(msg), tmpl.UDBlockSize())
-				// The first segment must hold the first character. The
-				// continuations have only the concatenation IE and can
-				// lose one unit at a character boundary.
-				c.UDH = tpdu.UserDataHeader{ie}
-				next := c.UDBlockSize()
-				first, shrink := 1, 0
+				// The proprietary padding IE repeats, so every segment
+				// has the same capacity. A boundary can lose one septet
+				// or one UCS2 code unit.
+				unit, shrink := 1, 0
 				if sevenBit && bytes.IndexByte(msg, 0x1b) >= 0 {
 					shrink = 1
-					if msg[0] == 0x1b {
-						first = 2
-					}
 				}
 				if ucs {
-					first = 2
-					for i := 0; i+1 < len(msg); i += 2 {
+					unit = 2
+					for i := 0; i < len(msg); i += 2 {
 						if msg[i]&0xfc == 0xd8 {
 							shrink = 2
-							if i == 0 {
-								first = 4
-							}
 							break
 						}
 					}
 				}
 				if errors.Is(err, tpdu.ErrOverlength) {
-					require.Less(t, bs, first)
+					require.Less(t, bs, unit+shrink)
 				} else {
-					require.GreaterOrEqual(t, bs, first)
-					require.Greater(t, len(msg), max(first, bs-shrink)+254*(next-shrink))
+					require.GreaterOrEqual(t, bs, unit)
+					require.Greater(t, len(msg), 255*max(unit, bs-shrink))
 				}
 			default:
 				t.Fatalf("unexpected error %v", err)
@@ -4640,12 +4632,9 @@ func FuzzSegment(f *testing.F) {
 				require.Equal(t, tudh, p.UDH)
 				continue
 			}
-			// The only template IE generated here is 0x70. Continuations
-			// omit it (3GPP TS 23.040 Section 9.2.3.24.7).
-			if i > 0 {
-				require.Len(t, p.UDH, 1)
-			} else {
-				require.Len(t, p.UDH, len(tudh)+1)
+			require.Len(t, p.UDH, len(tudh)+1)
+			for j, ie := range tudh {
+				require.Equal(t, ie, p.UDH[j])
 			}
 			// an IE with no data may be nil or empty
 			want, err := p.UDH.MarshalBinary()

@@ -64,10 +64,10 @@ func (ie InformationElement) marshalledLen() int {
 	return 2 + len(ie.Data)
 }
 
-// clone returns a copy of the UDH that shares no memory with it. A nil UDH,
+// Clone returns a copy of the UDH that shares no memory with it. A nil UDH,
 // which is not marshalled, stays nil, and an empty one, which is marshalled
 // as a TP-UDHL of 0, stays empty.
-func (udh UserDataHeader) clone() UserDataHeader {
+func (udh UserDataHeader) Clone() UserDataHeader {
 	if udh == nil {
 		return nil
 	}
@@ -602,6 +602,10 @@ const (
 	// reference number IE, as defined in 3GPP TS 23.040 Section 9.2.3.24.8.
 	IEIConcat16Bit byte = 0x08
 
+	// IEIWCMP identifies the Wireless Control Message Protocol IE
+	// (3GPP TS 23.040 Section 9.2.3.24.9).
+	IEIWCMP byte = 0x09
+
 	// IEITextFormatting identifies the Text Formatting IE,
 	// as defined in 3GPP TS 23.040 Section 9.2.3.24.10.1.1.
 	IEITextFormatting byte = 0x0a
@@ -695,6 +699,9 @@ const (
 	// Locking Shift IE, as defined in 3GPP TS 23.040 Section 9.2.3.24.16.
 	IEINationalLanguageLockingShift byte = 0x25
 
+	// IEIFiller identifies the Filler IE (3GPP TS 23.040 Section 9.2.3.24.17).
+	IEIFiller byte = 0x26
+
 	// 3GPP TS 23.040 Section 9.2.3.24.7 and TS 31.115 Section 4.1
 	// reserve this range for (U)SIM Toolkit Security Headers.
 	IEISIMToolkitSecurityHeaderMin byte = 0x70
@@ -714,15 +721,33 @@ func IsToolkitSecurityHeader(id byte) bool {
 	return id >= IEISIMToolkitSecurityHeaderMin && id <= IEISIMToolkitSecurityHeaderMax
 }
 
-// continuationHeader removes the Toolkit IEs that only the first segment
-// carries (3GPP TS 23.040 Section 9.2.3.24.7 and 3GPP TS 31.115 Sections
-// 4.3 and 4.5). The template and its backing array are not changed.
+// HasToolkitSecurityHeader reports whether the header contains any (U)SIM
+// Toolkit Security Header IE.
+func (udh UserDataHeader) HasToolkitSecurityHeader() bool {
+	return slices.ContainsFunc(udh, func(ie InformationElement) bool {
+		return IsToolkitSecurityHeader(ie.ID)
+	})
+}
+
+// ContinuationHeader returns an independent copy of udh without the Toolkit
+// security headers and Reply Address carried only by the first segment.
+// It preserves IE order and the distinction between nil and empty headers.
+func (udh UserDataHeader) ContinuationHeader() UserDataHeader {
+	return udh.continuationHeader().Clone()
+}
+
+// continuationHeader may share storage with the template. Only the first
+// segment carries Toolkit security headers and the alternate Reply Address
+// (3GPP TS 23.040 Sections 9.2.3.24.7 and 9.2.3.24.10.1.17,
+// TS 31.115 Sections 4.3 and 4.5).
 func (udh UserDataHeader) continuationHeader() UserDataHeader {
-	toolkit := func(ie InformationElement) bool { return IsToolkitSecurityHeader(ie.ID) }
-	if !slices.ContainsFunc(udh, toolkit) {
+	firstOnly := func(ie InformationElement) bool {
+		return IsToolkitSecurityHeader(ie.ID) || ie.ID == IEIReplyAddress
+	}
+	if !slices.ContainsFunc(udh, firstOnly) {
 		return udh
 	}
-	return slices.DeleteFunc(slices.Clone(udh), toolkit)
+	return slices.DeleteFunc(slices.Clone(udh), firstOnly)
 }
 
 // EncodeUserData converts a UTF8 message into corresponding TPDU User Data.

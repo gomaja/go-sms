@@ -98,7 +98,7 @@ func NewEncoder(options ...EncoderOption) *Encoder {
 		option.ApplyEncoderOption(&e)
 	}
 	// The options may hold slices the caller goes on to change.
-	e.pdu = cloneTPDU(&e.pdu)
+	e.pdu = e.pdu.Clone()
 	if e.MsgCount == nil {
 		e.MsgCount = sharedMR
 	}
@@ -145,8 +145,12 @@ func NewEncoder(options ...EncoderOption) *Encoder {
 // When the Encoder chooses the alphabet, it also chooses the national language
 // tables, so it replaces any National Language Single Shift or Locking Shift
 // IE in the template UDH by those of the tables it chose, as defined in 3GPP
-// TS 23.040 Sections 9.2.3.24.15 and 9.2.3.24.16. The other IEs of the
-// template UDH, such as application port addressing, are kept in every TPDU.
+// TS 23.040 Sections 9.2.3.24.15 and 9.2.3.24.16. Toolkit security headers
+// and the Reply Address appear only in the first segment. EMS and E-Mail
+// Header IEs require segment-specific construction, so Encode accepts them
+// only for single messages. Other IEs, such as port addressing, are repeated.
+// A template must have no concatenation IE and any Command or Response
+// Packet IE must have empty data. Replace ignored headers before splitting.
 //
 // The errors of tpdu.TPDU.Segment are returned too, and can be matched with
 // errors.Is or errors.As: tpdu.ErrOddUCS2Length for a UCS2 message of odd length,
@@ -165,7 +169,7 @@ func (e Encoder) Encode(msg []byte, options ...EncoderOption) ([]tpdu.TPDU, erro
 	e.eopts = slices.Clip(e.eopts)
 	e.sopts = slices.Clip(e.sopts)
 	if len(options) > 0 {
-		e.pdu = cloneTPDU(&e.pdu)
+		e.pdu = e.pdu.Clone()
 	}
 	for _, option := range options {
 		option.ApplyEncoderOption(&e)
@@ -191,7 +195,7 @@ func (e Encoder) Encode(msg []byte, options ...EncoderOption) ([]tpdu.TPDU, erro
 	// The segments share the template UDH and the message, or its GSM7
 	// coding, whose segments share one backing array.
 	for i := range pdus {
-		pdus[i] = cloneTPDU(&pdus[i])
+		pdus[i] = pdus[i].Clone()
 	}
 	return pdus, nil
 }

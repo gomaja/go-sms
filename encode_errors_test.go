@@ -15,7 +15,7 @@ import (
 // The errors of tpdu.TPDU.Segment are returned by the Encoder, without any
 // TPDU, and no counter is drawn from.
 func TestEncodeReturnsSegmentErrors(t *testing.T) {
-	bigUDH := tpdu.WithUDH(tpdu.UserDataHeader{{ID: 0x70, Data: make([]byte, 134)}})
+	bigUDH := tpdu.WithUDH(tpdu.UserDataHeader{{ID: 0x80, Data: make([]byte, 134)}})
 	patterns := []struct {
 		name    string
 		msg     []byte
