@@ -6,11 +6,12 @@ package semioctet
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Mapping from half-octet value to UTF-8 digit.
 // The trailing 'F' is never returned but is provided to detect fill.
-var decodeDigits = "0123456789*#abcF"
+const decodeDigits = "0123456789*#abcF"
 
 // Decode converts a semi-octet encoded field into the corresponding array of
 // UTF-8 digits, as per 3GPP TS 23.040 Section 9.1.2.3
@@ -42,45 +43,46 @@ func Decode(dst, src []byte) ([]byte, int, error) {
 	return dst[:wi], ri, nil
 }
 
-var encodeDigits = map[byte]int{
-	'0': 0, '1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7,
-	'8': 8, '9': 9, '*': 10, '#': 11, 'a': 12, 'b': 13, 'c': 14,
+const invalidDigit = 0xff
+
+// Build the read-only inverse once, excluding the fill nibble.
+var encodeDigits = func() [256]byte {
+	var digits [256]byte
+	for i := range digits {
+		digits[i] = invalidDigit
+	}
+	for i := 0; i < 15; i++ {
+		digits[decodeDigits[i]] = byte(i)
+	}
+	return digits
+}()
+
+// Encode converts digits into semi-octets (3GPP TS 23.040 §9.1.2.3).
+func Encode(src []byte) ([]byte, error) {
+	if len(src) == 0 {
+		return src[:0:0], nil
+	}
+	return AppendEncode(nil, src)
 }
 
-// Encode converts an array of UTF-8 digits into semi-octet format, as per 3GPP
-// TS 23.040 Section 9.1.2.3
-//
-// The return values are the encoded field, and any error detected during the
-// conversion.
-func Encode(src []byte) ([]byte, error) {
-	l := (len(src) + 1) / 2
-	if l == 0 {
-		return append(src[:0:0], src...), nil
-	}
-	b := make([]byte, l)
-	hi := false
-	p := 0
-	wi := 0
+// AppendEncode appends the semi-octet representation of src to dst.
+// An invalid digit leaves dst and its spare capacity unchanged.
+// The appended region must not overlap src.
+func AppendEncode(dst, src []byte) ([]byte, error) {
 	for _, d := range src {
-		e, ok := encodeDigits[d]
-		if !ok {
-			return nil, ErrInvalidDigit(d)
-		}
-		if hi {
-			p = p | int(e<<4)
-			b[wi] = byte(p)
-			wi++
-			hi = false
-		} else {
-			p = e
-			hi = true
+		if encodeDigits[d] == invalidDigit {
+			return dst, ErrInvalidDigit(d)
 		}
 	}
-	if hi {
-		p = p | 0xf0
-		b[wi] = byte(p)
+	dst = slices.Grow(dst, len(src)/2+len(src)%2)
+	for len(src) >= 2 {
+		dst = append(dst, encodeDigits[src[0]]|encodeDigits[src[1]]<<4)
+		src = src[2:]
 	}
-	return b, nil
+	if len(src) != 0 {
+		dst = append(dst, encodeDigits[src[0]]|0xf0)
+	}
+	return dst, nil
 }
 
 // ErrInvalidDigit indicates that the digit can not be encoded into semioctet

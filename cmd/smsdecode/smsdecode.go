@@ -188,8 +188,12 @@ func dumpCommand(d *dumper, t *tpdu.TPDU, raw []byte) {
 // length of a header that was ignored when decoded.
 func commandDataLength(t *tpdu.TPDU, raw []byte) int {
 	const daOffset = 5
-	if len(raw) > daOffset {
-		if cdl := daOffset + 2 + (int(raw[daOffset])+1)/2; cdl < len(raw) {
+	if len(raw) > daOffset+1 {
+		prefix := 2
+		if tpdu.TypeOfNumber(raw[daOffset+1]>>4&7) == tpdu.TonExtension {
+			prefix++
+		}
+		if cdl := daOffset + prefix + (int(raw[daOffset])+1)/2; cdl < len(raw) {
 			return int(raw[cdl])
 		}
 	}

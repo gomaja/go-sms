@@ -95,7 +95,7 @@ func runTool(t *testing.T) []shownTable {
 	require.NoError(t, cmd.Run())
 	require.Empty(t, stderr.String())
 
-	headerRE := regexp.MustCompile(`^(.+) (Locking|Shift) \(NLI=(\d+)\)$`)
+	headerRE := regexp.MustCompile(`^(.+) (Locking|Shift) \(NLI=(\d+)(, Basic default)?\)$`)
 	lines := strings.Split(stdout.String(), "\n")
 	var tables []shownTable
 	for len(lines) > 1 {
@@ -103,6 +103,11 @@ func runTool(t *testing.T) []shownTable {
 		require.NotNil(t, m, "table header %q", lines[0])
 		nli, err := strconv.Atoi(m[3])
 		require.NoError(t, err)
+		if nli == charset.Spanish && m[2] == "Locking" {
+			require.Equal(t, "Spanish Locking (NLI=2, Basic default)", lines[0])
+		} else {
+			require.Empty(t, m[4])
+		}
 		tab := shownTable{header: lines[0], nli: nli, shift: m[2] == "Shift"}
 		require.Equal(t, "      0x0_ 0x1_ 0x2_ 0x3_ 0x4_ 0x5_ 0x6_ 0x7_ ", lines[1], tab.header)
 		for row := 0; row < 16; row++ {

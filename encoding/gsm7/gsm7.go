@@ -64,7 +64,7 @@ type Encoder struct {
 
 // DecoderOption applies an option to a Decoder.
 type DecoderOption interface {
-	applyDecoderOption(*Decoder)
+	applyDecoderOption(Decoder) Decoder
 }
 
 // EncoderOption applies an option to an Encoder.
@@ -76,7 +76,7 @@ type EncoderOption interface {
 func NewDecoder(options ...DecoderOption) Decoder {
 	d := Decoder{}
 	for _, option := range options {
-		option.applyDecoderOption(&d)
+		d = option.applyDecoderOption(d)
 	}
 	if d.set == nil {
 		d.set = decoders.get(charset.Default)
@@ -321,8 +321,9 @@ type CharsetOption struct {
 	nli int
 }
 
-func (o CharsetOption) applyDecoderOption(d *Decoder) {
+func (o CharsetOption) applyDecoderOption(d Decoder) Decoder {
 	d.set = decoders.get(o.nli)
+	return d
 }
 
 func (o CharsetOption) applyEncoderOption(e *Encoder) {
@@ -335,8 +336,9 @@ type ExtCharsetOption struct {
 	nli int
 }
 
-func (o ExtCharsetOption) applyDecoderOption(d *Decoder) {
+func (o ExtCharsetOption) applyDecoderOption(d Decoder) Decoder {
 	d.ext = extDecoders.get(o.nli)
+	return d
 }
 
 func (o ExtCharsetOption) applyEncoderOption(e *Encoder) {
@@ -391,15 +393,17 @@ func WithSubstituteFunc(sub func(r rune) rune) SubstituteOption {
 // the character set, or rejects it if the Decoder is Strict.
 type NullDecoder struct{}
 
-func (o NullDecoder) applyDecoderOption(d *Decoder) {
+func (o NullDecoder) applyDecoderOption(d Decoder) Decoder {
 	d.ext = noExt
+	return d
 }
 
 // StrictOption is the DecoderOption of Strict.
 type StrictOption struct{}
 
-func (o StrictOption) applyDecoderOption(d *Decoder) {
+func (o StrictOption) applyDecoderOption(d Decoder) Decoder {
 	d.strict = true
+	return d
 }
 
 var (

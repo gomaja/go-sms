@@ -432,7 +432,7 @@ func TestVPUnmarshalBinary(t *testing.T) {
 			[]byte{0x03, 0x30, 0x2d, 0x54, 0x00, 0x00, 0x00},
 			tpdu.VpfEnhanced, 4,
 			tpdu.ValidityPeriod{},
-			tpdu.NewDecodeError("enhanced", 1, bcd.ErrInvalidOctet(0x2d))},
+			tpdu.NewDecodeError("enhanced", 2, bcd.ErrInvalidOctet(0x2d))},
 		{"nonzero pad enhancedNotPresent",
 			[]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00},
 			tpdu.VpfEnhanced, 1,
@@ -494,12 +494,12 @@ func TestVPUnmarshalBinary(t *testing.T) {
 			[]byte{0x03, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00},
 			tpdu.VpfEnhanced, 1,
 			tpdu.ValidityPeriod{},
-			tpdu.NewDecodeError("enhanced", 1, tpdu.ErrInvalid)},
+			tpdu.NewDecodeError("enhanced", 2, tpdu.ErrInvalid)},
 		{"seconds enhancedHHMMSS",
 			[]byte{0x03, 0x00, 0x00, 0x99, 0x00, 0x00, 0x00},
 			tpdu.VpfEnhanced, 1,
 			tpdu.ValidityPeriod{},
-			tpdu.NewDecodeError("enhanced", 1, tpdu.ErrInvalid)},
+			tpdu.NewDecodeError("enhanced", 3, tpdu.ErrInvalid)},
 	}
 	for _, p := range patterns {
 		f := func(t *testing.T) {
@@ -710,4 +710,54 @@ func TestEVPFString(t *testing.T) {
 	for _, p := range patterns {
 		assert.Equal(t, p.out, p.evpf.String())
 	}
+}
+
+func TestValidityPeriodReceiverReuse(t *testing.T) {
+	var v tpdu.ValidityPeriod
+	for _, tc := range []struct {
+		format tpdu.ValidityPeriodFormat
+		wire   []byte
+	}{
+		{tpdu.VpfAbsolute, unhex(t, "42 10 10 21 00 00 00")},
+		{tpdu.VpfRelative, []byte{1}},
+		{tpdu.VpfEnhanced, []byte{0x82, 0, 5, 0, 0, 0, 0}},
+		{tpdu.VpfNotPresent, nil},
+	} {
+		n, err := v.UnmarshalBinary(tc.wire, tc.format)
+		require.NoError(t, err)
+		require.Equal(t, len(tc.wire), n)
+		var fresh tpdu.ValidityPeriod
+		_, err = fresh.UnmarshalBinary(tc.wire, tc.format)
+		require.NoError(t, err)
+		require.Equal(t, fresh, v)
+	}
+	for i := 0; i < 7; i++ {
+		v.SetRelative(time.Hour)
+		n, err := v.UnmarshalBinary(make([]byte, i), tpdu.VpfAbsolute)
+		require.ErrorIs(t, err, tpdu.ErrUnderflow)
+		require.Zero(t, n)
+		require.Zero(t, v)
+	}
+}
+
+func FuzzValidityPeriodReceiverReuse(f *testing.F) {
+	f.Add(byte(3), []byte{0x42, 0x10, 0x10, 0, 0, 0, 0})
+	f.Add(byte(1), []byte{0x83, 0, 0x10, 0x06, 0xff, 0, 0})
+	f.Add(byte(2), []byte{0xff})
+	f.Add(byte(0), []byte{})
+	f.Fuzz(func(t *testing.T, format byte, src []byte) {
+		var fresh, reused tpdu.ValidityPeriod
+		_, err := reused.UnmarshalBinary([]byte{0x82, 0, 1, 0, 0, 0, 0}, tpdu.VpfEnhanced)
+		require.NoError(t, err)
+		reused.Time.Time = time.Unix(1, 0)
+		vpf := tpdu.ValidityPeriodFormat(format % 5)
+		n, e := fresh.UnmarshalBinary(src, vpf)
+		m, err := reused.UnmarshalBinary(src, vpf)
+		require.Equal(t, e, err)
+		require.Equal(t, n, m)
+		require.Equal(t, fresh, reused)
+		if n > len(src) {
+			t.Fatalf("consumed %d of %d", n, len(src))
+		}
+	})
 }

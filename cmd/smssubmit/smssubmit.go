@@ -34,7 +34,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *number == "" || *msg == "" || fs.NArg() != 0 {
+	if *number == "" || *number == "+" || *msg == "" || fs.NArg() != 0 {
 		fs.Usage()
 		return 2
 	}

@@ -590,3 +590,21 @@ func TestMainProcess(t *testing.T) {
 		assert.Contains(t, stderr.String(), p.stderr, "%v", p.args)
 	}
 }
+
+func TestExtendedDestination(t *testing.T) {
+	for _, tc := range []struct{ wire, field string }{
+		{"020100010204f19011a2024142", "TP-CDL: 2"},
+		{"010104f19011a27f040141", "TP-PID: 0x7f"},
+	} {
+		var out, diag bytes.Buffer
+		require.Zero(t, run([]string{"-o", tc.wire}, &out, &diag), diag.String())
+		require.Contains(t, out.String(), "TP-DA: 112*\n")
+		require.Contains(t, out.String(), tc.field+"\n")
+	}
+	raw, err := hex.DecodeString("020100010204f19011a2024142")
+	require.NoError(t, err)
+	require.Equal(t, 2, commandDataLength(&tpdu.TPDU{}, raw))
+	for n := 0; n < 11; n++ {
+		require.Equal(t, 0, commandDataLength(&tpdu.TPDU{}, raw[:n]))
+	}
+}

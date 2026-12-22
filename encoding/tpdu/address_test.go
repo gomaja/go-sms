@@ -485,6 +485,7 @@ func oddFill(src []byte) bool {
 func FuzzAddressUnmarshalBinary(f *testing.F) {
 	for _, seed := range [][]byte{
 		{0, 0},
+		{4, 0xf1, 0x90, 0x11, 0xa2},
 		{11, 0x91, 0x16, 0x04, 0x89, 0x56, 0x26, 0xf9},
 		{15, 0x91, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe},
 		{14, 0xd1, 0xED, 0xF2, 0x7C, 0x1E, 0x3E, 0x97, 0xE7},
@@ -510,14 +511,18 @@ func FuzzAddressUnmarshalBinary(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if n != 2+(int(src[0])+1)/2 || n > len(src) {
+		prefix := 2
+		if src[1]&0x70 == 0x70 {
+			prefix++
+		}
+		if n != prefix+(int(src[0])+1)/2 || n > len(src) {
 			t.Fatalf("% x: read %d octets", src, n)
 		}
 		b, err := a.MarshalBinary()
 		if err != nil {
 			t.Fatalf("% x: %+v marshal error %v", src, a, err)
 		}
-		if a.TypeOfNumber() != tpdu.TonAlphanumeric && !midFill(src[2:n]) && !oddFill(src[:n]) {
+		if a.TypeOfNumber() != tpdu.TonAlphanumeric && !midFill(src[prefix:n]) && !oddFill(src[:n]) {
 			if !bytes.Equal(src[:n], b) {
 				t.Fatalf("% x: remarshalled to % x", src[:n], b)
 			}

@@ -12,6 +12,9 @@ import (
 )
 
 var (
+	// ErrInvalidUTF8 indicates malformed UTF-8 input to EncodeUSSD.
+	ErrInvalidUTF8 = errors.New("cbs: invalid UTF-8")
+
 	// ErrUnsupported means a TS 23.038 Section 5 coding cannot be used
 	// by the text helpers: "compressed", "8 bit data", "Message with
 	// User Data Header (UDH) structure", "I1 protocol message", or
@@ -112,7 +115,8 @@ func (d DCS) DecodeUSSD(b []byte) (text, lang string, err error) {
 
 // EncodeUSSD encodes text using the TS 23.038 Section 5 coding in d.
 // Reserved codings return a wrapped ErrReserved; unsupported codings return
-// a wrapped ErrUnsupported. Text must be valid UTF-8. UCS2 is strict:
+// a wrapped ErrUnsupported. Malformed text returns a wrapped
+// ErrInvalidUTF8. UCS2 is strict:
 // Section 6.2.3 specifies "Bits per character: 16", so a character above
 // U+FFFF is rejected. Codec errors are wrapped, preserving errors.Is/As.
 // No text or octet length limit is imposed, and empty text is accepted.
@@ -146,6 +150,9 @@ func (d DCS) EncodeUSSD(text, lang string) ([]byte, error) {
 		}
 		septets, err := gsm7.Encode([]byte(text))
 		if err != nil {
+			if !utf8.ValidString(text) {
+				return nil, fmt.Errorf("encoding GSM7 USSD text: %w: %w", ErrInvalidUTF8, err)
+			}
 			return nil, fmt.Errorf("encoding GSM7 USSD text: %w", err)
 		}
 		out, err := gsm7.Pack7BitUSSD(septets)
@@ -156,7 +163,7 @@ func (d DCS) EncodeUSSD(text, lang string) ([]byte, error) {
 	}
 	// []rune replaces invalid UTF-8 with U+FFFD, which UCS2 could encode.
 	if !utf8.ValidString(text) {
-		return nil, fmt.Errorf("encoding UCS2 USSD text: invalid UTF-8")
+		return nil, fmt.Errorf("encoding UCS2 USSD text: %w", ErrInvalidUTF8)
 	}
 	body, err := ucs2.Encode([]rune(text))
 	if err != nil {

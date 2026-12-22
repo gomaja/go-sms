@@ -217,11 +217,16 @@ func TestUSSDCodecErrors(t *testing.T) {
 		dcs  cbs.DCS
 		lang string
 	}{{cbs.GSM7, ""}, {cbs.UCS2, ""}, {0x10, "en"}, {0x11, "en"}, {0x12, "eng"}} {
-		if _, err := v.dcs.EncodeUSSD("a\xffb", v.lang); err == nil {
-			t.Errorf("%02x accepted invalid UTF-8", v.dcs)
-		}
+		_, err := v.dcs.EncodeUSSD("a\xffb", v.lang)
+		checkWrapped(t, err, cbs.ErrInvalidUTF8)
 		if v.dcs == cbs.GSM7 || v.dcs == 0x10 {
-			_, err := v.dcs.EncodeUSSD("ab日", v.lang)
+			var invalid gsm7.ErrInvalidUTF8
+			if !errors.As(err, &invalid) {
+				t.Fatalf("lost GSM7 error: %v", err)
+			}
+			_, err = v.dcs.EncodeUSSD("日\xff", v.lang)
+			checkWrapped(t, err, cbs.ErrInvalidUTF8)
+			_, err = v.dcs.EncodeUSSD("ab日", v.lang)
 			var unencodable gsm7.ErrUnencodable
 			if !errors.As(err, &unencodable) || unencodable.Rune != '日' {
 				t.Errorf("gsm7 error = %v", err)

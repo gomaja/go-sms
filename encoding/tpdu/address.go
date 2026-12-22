@@ -12,8 +12,9 @@ import (
 
 // Address represents a phone number.
 type Address struct {
-	TOA  byte
-	Addr string
+	TOA         byte
+	ExtendedTOA byte // second Type-of-Address octet when TON is TonExtension
+	Addr        string
 }
 
 // AddressOption returns a new Address with an option applied.
@@ -48,6 +49,37 @@ func FromNumber(number string) AddressOption {
 // septets of alphanumeric characters.
 const maxAddressLength = 20
 
+// The second Type-of-Address octet consumes two of the available
+// semi-octets (3GPP TS 23.040 V20.1.0 §9.1.2.5).
+const maxExtendedAddressLength = 18
+
+func addressLayout(ton TypeOfNumber) (prefix, maxDigits int) {
+	if ton == TonExtension {
+		return 3, maxExtendedAddressLength
+	}
+	return 2, maxAddressLength
+}
+
+// NewEmergencyAddress builds a TP-DA for SMS to an Emergency Response
+// Centre (3GPP TS 23.040 V20.1.0 §§9.1.2.5 and 9.2.3.8). Either decimal
+// component may be omitted, but the delimiter is always present.
+func NewEmergencyAddress(number, category string) (Address, error) {
+	if number == "" && category == "" {
+		return Address{}, ErrInvalid
+	}
+	if len(number) >= maxExtendedAddressLength || len(category) > maxExtendedAddressLength-1-len(number) {
+		return Address{}, ErrOverlength
+	}
+	for _, part := range []string{number, category} {
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return Address{}, ErrInvalid
+			}
+		}
+	}
+	return Address{TOA: 0xf0, ExtendedTOA: 0x90, Addr: number + "*" + category}, nil
+}
+
 // MarshalBinary marshals an Address into binary.
 //
 // It returns the marshalled address and any error detected
@@ -65,8 +97,9 @@ const maxAddressLength = 20
 // with a character the default alphabet does not have in a
 // gsm7.ErrUnencodable error.
 //
-// An address longer than 20 digits, or 11 septets, cannot be encoded and
-// results in an ErrOverlength error.
+// An address longer than 20 digits (18 for extended TON) or 11 septets
+// results in an ErrOverlength error. ExtendedTOA is written as held for
+// TonExtension and must be zero for any other TON.
 // The TOA is encoded as held, except for an alphanumeric address:
 // 3GPP TS 23.040 Section 9.1.2.5 says "For Type-of-number = 101 bits 3,2,1,0
 // are reserved and shall be transmitted as 0000." Its numbering plan is
@@ -74,10 +107,15 @@ const maxAddressLength = 20
 // encodes to a zero length address with a zero TOA.
 func (a *Address) MarshalBinary() (dst []byte, err error) {
 	ton := a.TypeOfNumber()
+	if ton != TonExtension && a.ExtendedTOA != 0 {
+		return nil, NewEncodeError("addr", ErrInvalid)
+	}
+	headerLen, limit := addressLayout(ton)
+	l := len(a.Addr)
+	toa := a.TOA
 	var addr []byte
-	var l int // is digits and ignores the toa
-	switch ton {
-	case TonAlphanumeric:
+	if ton == TonAlphanumeric {
+		toa &^= 0x0f
 		if !utf8.ValidString(a.Addr) {
 			return nil, NewEncodeError("addr", ErrInvalidUTF8)
 		}
@@ -94,23 +132,21 @@ func (a *Address) MarshalBinary() (dst []byte, err error) {
 		if err != nil {
 			return nil, NewEncodeError("addr", err)
 		}
-	default:
-		if len(a.Addr) > maxAddressLength {
-			return nil, NewEncodeError("addr", ErrOverlength)
-		}
-		addr, err = semioctet.Encode([]byte(a.Addr))
-		if err != nil {
-			return nil, NewEncodeError("addr", err)
-		}
-		l = len(a.Addr)
+	} else if l > limit {
+		return nil, NewEncodeError("addr", ErrOverlength)
 	}
-	dst = make([]byte, 0, l+2)
-	toa := a.TOA
-	if ton == TonAlphanumeric {
-		toa &^= 0x0f
-	}
+	dst = make([]byte, 0, headerLen+(l+1)/2)
 	dst = append(dst, byte(l), toa)
-	dst = append(dst, addr...)
+	if ton == TonAlphanumeric {
+		return append(dst, addr...), nil
+	}
+	if ton == TonExtension {
+		dst = append(dst, a.ExtendedTOA)
+	}
+	dst, err = semioctet.AppendEncode(dst, []byte(a.Addr))
+	if err != nil {
+		return nil, NewEncodeError("addr", err)
+	}
 	return dst, nil
 }
 
@@ -118,8 +154,8 @@ func (a *Address) MarshalBinary() (dst []byte, err error) {
 //
 // It returns the number of bytes read from the source, and any error detected
 // while unmarshalling.
-// An Address-Length greater than 20 exceeds the maximum length of the address
-// field and results in an ErrOverlength error.
+// An Address-Length greater than 20 (18 for extended TON) results in an
+// ErrOverlength error.
 //
 // The Address-Length of a semi-octet address counts its digits, so the fill
 // semi-octet of an address with an odd number of digits, which a sender sets
@@ -139,20 +175,24 @@ func (a *Address) UnmarshalBinary(src []byte) (int, error) {
 }
 
 func (a *Address) unmarshalBinary(src []byte, r *decodeRecorder) (int, error) {
+	*a = Address{}
 	if len(src) < 2 {
 		return 0, NewDecodeError("addr", 0, ErrUnderflow)
 	}
 	l := int(src[0]) // len is semi-octets and ignores toa
-	if l > maxAddressLength {
+	toa := src[1]
+	ton := TypeOfNumber((toa >> 4) & 0x07)
+	ri, limit := addressLayout(ton)
+	if len(src) < ri {
+		return 2, NewDecodeError("addr", 2, ErrUnderflow)
+	}
+	if l > limit {
 		err := NewDecodeError("addr", 0, ErrOverlength)
 		if r.reject(err) {
 			return 0, err
 		}
 	}
-	ol := (l + 1) / 2 // octet length
-	toa := src[1]
-	ton := TypeOfNumber((toa >> 4) & 0x07)
-	ri := 2
+	ol := (l + 1) / 2
 	if len(src) < ri+ol {
 		return len(src), NewDecodeError("addr", ri, ErrUnderflow)
 	}
@@ -181,7 +221,12 @@ func (a *Address) unmarshalBinary(src []byte, r *decodeRecorder) (int, error) {
 		// whatever it holds, and then dropped, as it is not counted by the
 		// Address-Length. A 1111 before it is skipped, and the last
 		// semi-octet is then a digit.
-		baddr, n, err := semioctet.Decode(make([]byte, l+1), src[ri:ri+ol])
+		var scratch [maxAddressLength + 1]byte
+		digits := scratch[:]
+		if l > maxAddressLength { // Inspect can continue past a rejected length.
+			digits = make([]byte, l+1)
+		}
+		baddr, n, err := semioctet.Decode(digits[:l+1], src[ri:ri+ol])
 		ri += n
 		if err != nil {
 			return ri, NewDecodeError("addr", ri-n, err)
@@ -196,6 +241,11 @@ func (a *Address) unmarshalBinary(src []byte, r *decodeRecorder) (int, error) {
 		a.Addr = string(baddr[:l])
 	}
 	a.TOA = toa
+	if ton == TonExtension {
+		a.ExtendedTOA = src[2]
+	} else {
+		a.ExtendedTOA = 0
+	}
 	return ri, nil
 }
 
@@ -249,6 +299,9 @@ func (a *Address) SetNumberingPlan(np NumberingPlan) {
 // SetTypeOfNumber sets the TON field in the TOA.
 func (a *Address) SetTypeOfNumber(ton TypeOfNumber) {
 	a.TOA = (a.TOA &^ 0x70) | (byte(ton&0x7) << 4)
+	if a.TypeOfNumber() != TonExtension {
+		a.ExtendedTOA = 0
+	}
 }
 
 // TypeOfNumber extracts the TON field from the TOA.
@@ -284,9 +337,55 @@ const (
 	// TonAbbreviated indicates the number is in abbreviated format.
 	TonAbbreviated
 
-	// TonExtension is reserved for future extension.
+	// TonExtension indicates a second Type-of-Address octet.
 	TonExtension
 )
+
+// ExtendedTypeOfNumber is bits 6..4 of the second Type-of-Address octet
+// (3GPP TS 23.040 V20.1.0 §9.1.2.5).
+type ExtendedTypeOfNumber uint8
+
+const (
+	ExtendedTonUnknown   ExtendedTypeOfNumber = 0
+	ExtendedTonEmergency ExtendedTypeOfNumber = 1
+	ExtendedTonExtension ExtendedTypeOfNumber = 7
+)
+
+// ExtendedTypeOfNumber reports the extended TON and whether it is present.
+// Spare values are interpreted as Unknown without changing ExtendedTOA.
+func (a Address) ExtendedTypeOfNumber() (ExtendedTypeOfNumber, bool) {
+	if a.TypeOfNumber() != TonExtension {
+		return ExtendedTonUnknown, false
+	}
+	ton := ExtendedTypeOfNumber(a.ExtendedTOA >> 4 & 7)
+	switch ton {
+	case ExtendedTonEmergency, ExtendedTonExtension:
+		return ton, true
+	default:
+		return ExtendedTonUnknown, true
+	}
+}
+
+// SetExtendedTypeOfNumber selects the two-octet format and preserves the NPI.
+func (a *Address) SetExtendedTypeOfNumber(ton ExtendedTypeOfNumber) error {
+	if ton > ExtendedTonExtension {
+		return ErrInvalid
+	}
+	a.TOA = 0xf0 | (a.TOA & 0x0f)
+	a.ExtendedTOA = 0x80 | byte(ton)<<4
+	return nil
+}
+
+// EffectiveNumberingPlan interprets reserved values as Unknown per
+// 3GPP TS 23.040 V20.1.0 §9.1.2.5. NumberingPlan returns the raw value.
+func (a Address) EffectiveNumberingPlan() NumberingPlan {
+	switch np := a.NumberingPlan(); np {
+	case NpISDN, NpData, NpTelex, NpScSpecificA, NpScSpecificB, NpNational, NpPrivate, NpErmes:
+		return np
+	default:
+		return NpUnknown
+	}
+}
 
 // NumberingPlan corresponds to bits 3,2,1,0 of the Address TOA field.
 // i.e. 1yyyxxxx
