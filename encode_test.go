@@ -483,7 +483,7 @@ func TestEncode(t *testing.T) {
 	for _, p := range patterns {
 		f := func(t *testing.T) {
 			out, err := sms.Encode(p.msg, freshCounters(p.options...)...)
-			assert.Equal(t, p.err, err)
+			assert.ErrorIs(t, err, p.err)
 			assert.Equal(t, p.out, out)
 		}
 		t.Run(p.name, f)
@@ -556,7 +556,7 @@ func TestEncoderEncode(t *testing.T) {
 		f := func(t *testing.T) {
 			e := sms.NewEncoder(freshCounters(sms.AsSubmit)...)
 			out, err := e.Encode(p.msg, p.options...)
-			assert.Equal(t, p.err, err)
+			assert.ErrorIs(t, err, p.err)
 			assert.Equal(t, p.out, out)
 		}
 		t.Run(p.name, f)

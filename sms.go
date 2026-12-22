@@ -4,10 +4,11 @@
 package sms
 
 import (
-	"errors"
+	"encoding/binary"
 	"slices"
 	"unicode/utf8"
 
+	"github.com/gomaja/go-sms/encoding/gsm7"
 	"github.com/gomaja/go-sms/encoding/tpdu"
 	"github.com/gomaja/go-sms/encoding/ucs2"
 )
@@ -17,7 +18,8 @@ type DecodeConfig struct {
 	dopts []tpdu.UDDecodeOption
 }
 
-// Decode returns the UTF-8 message contained in a set of TPDUs.
+// Decode returns the message contained in a set of TPDUs. Text is decoded
+// as UTF-8. Binary (Alpha8Bit) and SMS-COMMAND data are returned as raw octets.
 //
 // For concatenated messages the segments are assumed to be the component
 // TPDUs, in order. This is the case for segments returned by the Collector,
@@ -31,12 +33,59 @@ type DecodeConfig struct {
 // the default character set alone, so WithCharset(charset.Turkish) leaves the
 // Turkish tables as the only national language tables available.
 //
-// A UTF-16 surrogate pair split between two consecutive UCS2 segments is
-// decoded as the one character it codes. Any other surrogate is unpaired and
-// decoded as U+FFFD, as ucs2.Decode does, including a high surrogate that
-// ends the last segment or that is followed by a segment that does not start
-// with a low surrogate.
+// A UTF-16 surrogate pair split between UCS2 segments is decoded as one
+// character, skipping any intervening empty UCS2 segments. An unpaired
+// surrogate decodes as U+FFFD, including a high surrogate at the end of the
+// message or before a segment in another alphabet.
 func Decode(segments []*tpdu.TPDU, options ...DecodeOption) ([]byte, error) {
+	msg, _, err := decode(segments, options, false)
+	return msg, err
+}
+
+// SegmentDecodeReport lists replacements in one segment. Segment is one-based.
+// Offsets index the original UD, in unpacked septets for GSM7 or bytes for UCS2.
+type SegmentDecodeReport struct {
+	Segment int
+	GSM7    []gsm7.Replacement
+	UCS2    []ucs2.Replacement
+}
+
+// SplitSurrogate locates both units of a UTF-16 pair spanning segments.
+// Segments are one-based and byte offsets in the original UDs are zero-based.
+type SplitSurrogate struct {
+	HighSegment int
+	HighOffset  int
+	LowSegment  int
+	LowOffset   int
+}
+
+// DecodeDiagnostics lists segments with replacements and pairs split across
+// segments, in message order. Each list is nil when there are no such events.
+type DecodeDiagnostics struct {
+	Segments        []SegmentDecodeReport
+	SplitSurrogates []SplitSurrogate
+}
+
+// DecodeReport decodes a message as Decode does and reports replacements and
+// split pairs. Empty UCS2 segments preserve a pending high surrogate. On a
+// decoding error the message is nil and diagnostics cover the decoded prefix.
+func DecodeReport(segments []*tpdu.TPDU, options ...DecodeOption) ([]byte, DecodeDiagnostics, error) {
+	return decode(segments, options, true)
+}
+
+// A trailing high surrogate can be resolved only after the rest of its
+// segment has already been reported.
+func (d *DecodeDiagnostics) unpaired(segment, offset int, unit uint16) {
+	n := len(d.Segments)
+	if n == 0 || d.Segments[n-1].Segment != segment {
+		d.Segments = append(d.Segments, SegmentDecodeReport{Segment: segment})
+	}
+	r := &d.Segments[len(d.Segments)-1]
+	r.UCS2 = append(r.UCS2, ucs2.Replacement{Offset: offset, Unit: unit})
+}
+
+func decode(segments []*tpdu.TPDU, options []DecodeOption, collectReport bool) ([]byte, DecodeDiagnostics, error) {
+	var report DecodeDiagnostics
 	cfg := DecodeConfig{}
 	for _, option := range options {
 		option.ApplyDecodeOption(&cfg)
@@ -47,39 +96,80 @@ func Decode(segments []*tpdu.TPDU, options ...DecodeOption) ([]byte, error) {
 	n := 0
 	for _, s := range segments {
 		if s == nil {
-			return nil, ErrMissingSegment
+			return nil, report, ErrMissingSegment
 		}
 		// An SMS-COMMAND has no TP-DCS, so its TP-CD is never compressed.
 		if s.SmsType() != tpdu.SmsCommand && s.DCS.Compressed() {
-			return nil, ErrCompressedUserData
+			return nil, report, ErrCompressedUserData
 		}
 		n += len(s.UD)
 	}
 	m := make([]byte, 0, n)
-	// dangling holds a high surrogate that ended the previous segment, which
-	// the low surrogate at the start of the next segment may complete.
+	// A high surrogate at the end of one UD can pair only with the first
+	// unit of the next nonempty UCS2 UD (RFC 2781 §2.2).
 	var dangling ucs2.ErrDanglingSurrogate
-	for _, s := range segments {
-		a := s.Alphabet()
-		ud := s.UD
+	var danglingSeg, danglingOff int
+	var danglingUnit uint16
+	for i, s := range segments {
+		segIdx := i + 1
+		a, ud := s.Alphabet(), s.UD
 		if dangling != nil {
 			if a == tpdu.AlphaUCS2 {
+				if len(ud) == 0 {
+					continue
+				}
 				ud = append(tpdu.UserData(dangling), ud...)
 			} else {
 				m = utf8.AppendRune(m, utf8.RuneError)
+				if collectReport {
+					report.unpaired(danglingSeg, danglingOff, danglingUnit)
+				}
+				dangling = nil
 			}
-			dangling = nil
 		}
-		d, err := tpdu.DecodeUserData(ud, s.UDH, a, cfg.dopts...)
-		if err != nil && !errors.As(err, &dangling) {
-			return nil, err
+		var d []byte
+		var err error
+		if collectReport {
+			r := SegmentDecodeReport{Segment: segIdx}
+			d, r.GSM7, r.UCS2, err = tpdu.DecodeUserDataReport(ud, s.UDH, a, cfg.dopts...)
+			if dangling != nil {
+				// A replacement at offset zero belongs to the prepended
+				// unit. Otherwise the decoder consumed it as part of a pair.
+				if len(r.UCS2) > 0 && r.UCS2[0].Offset == 0 {
+					report.unpaired(danglingSeg, danglingOff, danglingUnit)
+					r.UCS2 = r.UCS2[1:]
+				} else {
+					report.SplitSurrogates = append(report.SplitSurrogates, SplitSurrogate{
+						HighSegment: danglingSeg, HighOffset: danglingOff, LowSegment: segIdx, LowOffset: 0,
+					})
+				}
+				for j := range r.UCS2 {
+					r.UCS2[j].Offset -= 2
+				}
+			}
+			if len(r.GSM7)+len(r.UCS2) > 0 {
+				report.Segments = append(report.Segments, r)
+			}
+		} else {
+			d, err = tpdu.DecodeUserData(ud, s.UDH, a, cfg.dopts...)
+		}
+		dangling, _ = err.(ucs2.ErrDanglingSurrogate)
+		if err != nil && dangling == nil {
+			return nil, report, err
+		}
+		if collectReport && dangling != nil {
+			danglingSeg, danglingOff = segIdx, len(s.UD)-2
+			danglingUnit = binary.BigEndian.Uint16(dangling)
 		}
 		m = append(m, d...)
 	}
 	if dangling != nil {
 		m = utf8.AppendRune(m, utf8.RuneError)
+		if collectReport {
+			report.unpaired(danglingSeg, danglingOff, danglingUnit)
+		}
 	}
-	return m, nil
+	return m, report, nil
 }
 
 // IsCompleteMessage confirms that the TPDUs contain all the segments required

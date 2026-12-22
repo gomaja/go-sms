@@ -9,6 +9,7 @@ package main
 
 import (
 	"log"
+	"log/slog"
 	"time"
 
 	"github.com/gomaja/go-sms"
@@ -131,6 +132,22 @@ func counters(lastUsedTPMR int) *sms.Encoder {
 
 func unmarshalMO(bintpdu []byte) (*tpdu.TPDU, error) {
 	return sms.Unmarshal(bintpdu, sms.AsMO)
+}
+
+func encodeWithReport(msg []byte) ([]tpdu.TPDU, sms.EncodeDiagnostics, error) {
+	return sms.EncodeReport(msg, sms.To("12345"),
+		sms.WithCharset(charset.Turkish), sms.WithSubstitute('?'))
+}
+
+func decodeWithReport(parts []*tpdu.TPDU) ([]byte, sms.DecodeDiagnostics, error) {
+	return sms.DecodeReport(parts)
+}
+
+func logProgress(c *sms.Collector, pdu *tpdu.TPDU) {
+	slog.Info("SMS received", "tpdu", pdu.Summary(), "collector", c.Stats())
+	for _, pipe := range c.Pipes() {
+		slog.Debug("Awaiting segments", "pipe", pipe.Summary(), "missing", pipe.Missing())
+	}
 }
 
 func handleMsg(string, []byte) {

@@ -7,6 +7,9 @@ import (
 )
 
 var (
+	// ErrSubstituteUnsupported indicates substitution on a template that
+	// takes already encoded octets.
+	ErrSubstituteUnsupported = errors.New("substitution requires a GSM 7 bit template")
 	// ErrClosed indicates that the collector has been closed and is no longer
 	// accepting PDUs. It is also the reason given to the expiry handler for
 	// the reassemblies abandoned by Close.

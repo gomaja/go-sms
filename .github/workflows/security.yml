@@ -34,9 +34,8 @@ jobs:
   dependency-scanning:
     name: dependency scanning
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
+    outputs:
+      findings: ${{ steps.govulncheck.outputs.status != '' && steps.govulncheck.outputs.status != '0' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -49,32 +48,12 @@ jobs:
         id: govulncheck
         shell: bash
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           set +e
           "$(go env GOPATH)/bin/govulncheck" ./... 2>&1 | tee govulncheck.txt
           status=${PIPESTATUS[0]}
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit 0
-      - name: Report scheduled dependency findings
-        if: github.event_name == 'schedule' && steps.govulncheck.outputs.status != '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TITLE: 'Security scan: dependency findings'
-          BODY: |
-            The scheduled dependency scan found findings that need review.
-
-            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
-            The issue intentionally contains no vulnerability details beyond the scan category. Review the run output and security alerts before publishing any sensitive remediation detail.
-        run: |
-          set -euo pipefail
-          gh label create security --color d73a4a --description "Security follow-up" 2>/dev/null || true
-          existing="$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')"
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --body "$BODY"
-          else
-            gh issue create --title "$TITLE" --label security --body "$BODY"
-          fi
       - name: Fail on dependency findings
         if: steps.govulncheck.outputs.status != '0'
         run: exit 1
@@ -82,10 +61,11 @@ jobs:
   sast:
     name: sast
     runs-on: ubuntu-latest
+    outputs:
+      findings: ${{ steps.codeql_alerts.outputs.count != '' && steps.codeql_alerts.outputs.count != '0' }}
     permissions:
       actions: read
       contents: read
-      issues: write
       security-events: write
     steps:
       - uses: actions/checkout@v7.0.1
@@ -124,27 +104,6 @@ jobs:
           done
           echo "failed to query CodeQL alerts" >&2
           exit 1
-      - name: Report scheduled SAST findings
-        if: github.event_name == 'schedule' && steps.codeql_alerts.outputs.count != '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TITLE: 'Security scan: SAST findings'
-          BODY: |
-            The scheduled SAST scan has open CodeQL alerts that need review.
-
-            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            Alerts: ${{ github.server_url }}/${{ github.repository }}/security/code-scanning?query=tool%3ACodeQL+is%3Aopen
-
-            The issue intentionally contains no alert details beyond the scan category. Review the security alert before publishing remediation detail.
-        run: |
-          set -euo pipefail
-          gh label create security --color d73a4a --description "Security follow-up" 2>/dev/null || true
-          existing="$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')"
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --body "$BODY"
-          else
-            gh issue create --title "$TITLE" --label security --body "$BODY"
-          fi
       - name: Fail on scheduled SAST findings
         if: github.event_name == 'schedule' && steps.codeql_alerts.outputs.count != '0'
         run: exit 1
@@ -152,10 +111,11 @@ jobs:
   secret-detection:
     name: secret detection
     runs-on: ubuntu-latest
+    outputs:
+      findings: ${{ steps.gitleaks.outputs.status != '' && steps.gitleaks.outputs.status != '0' }}
     permissions:
       actions: read
       contents: read
-      issues: write
       security-events: write
     steps:
       - uses: actions/checkout@v7.0.1
@@ -182,27 +142,46 @@ jobs:
         with:
           sarif_file: gitleaks.sarif
           category: gitleaks
-      - name: Report scheduled secret-detection findings
-        if: github.event_name == 'schedule' && steps.gitleaks.outputs.status != '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TITLE: 'Security scan: secret-detection findings'
-          BODY: |
-            The scheduled secret-detection scan found findings that need review.
-
-            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            Alerts: ${{ github.server_url }}/${{ github.repository }}/security/code-scanning?query=tool%3Agitleaks+is%3Aopen
-
-            The issue intentionally contains no secret values or locations. Review the security alert before publishing any remediation detail.
-        run: |
-          set -euo pipefail
-          gh label create security --color d73a4a --description "Security follow-up" 2>/dev/null || true
-          existing="$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')"
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --body "$BODY"
-          else
-            gh issue create --title "$TITLE" --label security --body "$BODY"
-          fi
       - name: Fail on secret-detection findings
         if: steps.gitleaks.outputs.status != '0'
         run: exit 1
+
+  report-findings:
+    name: report scheduled findings
+    needs: [dependency-scanning, sast, secret-detection]
+    # Scans deliberately fail on findings. A missing output is not a finding.
+    if: >-
+      !cancelled() && github.event_name == 'schedule' &&
+      (needs.dependency-scanning.outputs.findings == 'true' ||
+       needs.sast.outputs.findings == 'true' ||
+       needs.secret-detection.outputs.findings == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update security issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DEPENDENCY: ${{ needs.dependency-scanning.outputs.findings }}
+          SAST: ${{ needs.sast.outputs.findings }}
+          SECRETS: ${{ needs.secret-detection.outputs.findings }}
+        run: |
+          set -euo pipefail
+          gh label create security --color d73a4a --description "Security follow-up" 2>/dev/null || true
+          for scan in dependency SAST secret-detection; do
+            case "$scan" in
+              dependency) [ "$DEPENDENCY" = true ] || continue ;;
+              SAST) [ "$SAST" = true ] || continue ;;
+              secret-detection) [ "$SECRETS" = true ] || continue ;;
+            esac
+            title="Security scan: $scan findings"
+            body="The scheduled $scan scan reported findings. Review the [workflow run]($RUN_URL) and security alerts before publishing any details."
+            existing="$(gh issue list --state open --search "\"$title\" in:title" --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")"
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body "$body"
+            else
+              gh issue create --title "$title" --label security --body "$body"
+            fi
+          done
