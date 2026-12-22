@@ -88,6 +88,13 @@ func NewCount(msg string, nli int) (Count, error) {
 	if err != nil {
 		return c, err
 	}
+	return countSegments(pdus), nil
+}
+
+// countSegments counts a nonempty message whose first and continuation
+// segments may have different header sizes.
+func countSegments(pdus []tpdu.TPDU) Count {
+	var c Count
 	alpha := pdus[0].Alphabet()
 	// The UD is septets for 7bit, as it is unpacked, and octets otherwise,
 	// two for each UCS-2 code unit.
@@ -106,8 +113,9 @@ func NewCount(msg string, nli int) (Count, error) {
 		unit = 2
 	}
 	c.Pdulen = pdus[0].UDBlockSize() / unit
-	c.Llen = len(pdus[len(pdus)-1].UD) / unit
-	c.Remaining = c.Pdulen - c.Llen
+	last := &pdus[len(pdus)-1]
+	c.Llen = len(last.UD) / unit
+	c.Remaining = last.UDBlockSize()/unit - c.Llen
 	c.Messages = len(pdus)
 	// A segment may be a unit short of the block size, as an escape sequence
 	// or a UTF-16 surrogate pair is not split between segments (3GPP TS
@@ -115,7 +123,7 @@ func NewCount(msg string, nli int) (Count, error) {
 	for _, p := range pdus {
 		c.Tlen += len(p.UD) / unit
 	}
-	return c, nil
+	return c
 }
 
 func hasEscapes(pdus []tpdu.TPDU) bool {

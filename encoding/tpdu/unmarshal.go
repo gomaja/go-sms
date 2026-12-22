@@ -230,7 +230,15 @@ func (t *TPDU) unmarshalPI(src []byte, ri int, r *decodeRecorder) (int, error) {
 			overBudget = true
 		}
 		if src[ri]&^PiExt != 0 {
-			r.piReserved(ri)
+			if overBudget {
+				// The rejection covers the entire excess run. Keep the discard
+				// rule for trailing data without recording a note per octet.
+				if r != nil {
+					*r.reservedPI = true
+				}
+			} else {
+				r.piReserved(ri)
+			}
 		}
 		// Keep the extension prefix that ordinary decoding committed before
 		// the budget error, even while locating the end of the received chain.
@@ -530,10 +538,16 @@ func (t *TPDU) unmarshalUserData(src []byte, r *decodeRecorder) (int, error) {
 		// in the TP-User-Data-Header field (including any padding)". A
 		// header off the septet boundary needs another octet for its
 		// fill bits when marshalled, even with no short message.
-		if alphabet == Alpha7Bit && udhl%7 != 0 && udhl+1 > t.maxUDOctets() {
-			err := NewDecodeError("udhl", 1, ErrOverlength)
-			if r.reject(err) {
-				return 0, err
+		if alphabet == Alpha7Bit && udhl > 0 {
+			headerSeptets := (udhl*8 + (7-udhl%7)%7) / 7
+			if sml7 < headerSeptets {
+				r.note("udl", 0, ErrInvalid)
+			}
+			if udhl%7 != 0 && udhl+1 > t.maxUDOctets() {
+				err := NewDecodeError("udhl", 1, ErrOverlength)
+				if r.reject(err) {
+					return 0, err
+				}
 			}
 		}
 		t.UDH = udh

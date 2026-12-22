@@ -4263,6 +4263,8 @@ func unmarshalSeeds() []string {
 		"04 d0" + strings.Repeat("aa", 230),
 		"04 d0" + strings.Repeat("aa", 231),
 		"05 c0 07 12",
+		// Extended destination address, followed by PID, DCS and user data.
+		"01 00 04 f1 90 11 a2 7f 04 01 41",
 		// ignored UDH, alphanumeric address
 		"41 00 04 91 3619 00 04 06 05 04 01 03 01 02",
 		"04 06 d0 e1f1d8 00 00 51507132200523 00",
@@ -4355,7 +4357,13 @@ func checkRemarshal(t *testing.T, d tpdu.TPDU, src, out []byte, label string) {
 	if piReserved(d) {
 		return
 	}
-	addrLen := func(i int) int { return 2 + (int(src[i])+1)/2 }
+	addrLen := func(i int) int {
+		n := 2 + (int(src[i])+1)/2
+		if src[i+1]&0x70 == 0x70 {
+			n++
+		}
+		return n
+	}
 	opts := func() int {
 		n := 1 + len(d.PIExt)
 		if d.PI.PID() {
@@ -5324,8 +5332,9 @@ func TestInspectEnhancedVP(t *testing.T) {
 		{"reserved extension", "80 01 00 00 00 00 00", []int{7}, []error{tpdu.ErrNonZero}},
 		{"no value room", "83 80 80 80 00 00 00", []int{11}, []error{tpdu.ErrUnderflow}},
 		{"zero seconds", "02 00 00 00 00 00 00", []int{7}, []error{tpdu.ErrInvalid}},
-		{"non-decimal seconds", "03 00 00 a0 00 00 00", []int{7}, []error{bcd.ErrInvalidOctet(0xa0)}},
-		{"invalid minutes", "03 00 06 00 00 00 00", []int{7}, []error{tpdu.ErrInvalid}},
+		{"non-decimal seconds", "03 00 00 a0 00 00 00", []int{9}, []error{bcd.ErrInvalidOctet(0xa0)}},
+		{"invalid minutes", "03 00 06 00 00 00 00", []int{8}, []error{tpdu.ErrInvalid}},
+		{"extended HHMMSS", "83 00 aa 06 99 00 00", []int{8, 9, 10}, []error{bcd.ErrInvalidOctet(0xaa), tpdu.ErrInvalid, tpdu.ErrInvalid}},
 		{"unused octets", "01 00 00 00 00 00 01", []int{12}, []error{tpdu.ErrNonZero}},
 		{"multiple errors", "0a 00 01 00 00 00 02", []int{6, 7, 8, 12}, []error{tpdu.ErrNonZero, tpdu.ErrInvalid, tpdu.ErrNonZero, tpdu.ErrNonZero}},
 	} {
@@ -5396,5 +5405,41 @@ func TestInspectResetAndOwnership(t *testing.T) {
 			src[i] ^= 0xff
 		}
 		require.Equal(t, fresh, got)
+	}
+}
+
+func TestInspectHeaderOnlySeptetCount(t *testing.T) {
+	// Six header octets need seven septets including fill (§9.2.3.16).
+	src := unhex(t, "41 00 00 91 00 00 06 05 00 03 01 02 01")
+	p := tpdu.TPDU{Direction: tpdu.MO}
+	require.NoError(t, p.UnmarshalBinary(src))
+	want := p
+	ds, err := p.Inspect(src)
+	require.NoError(t, err)
+	require.Equal(t, want, p)
+	require.Equal(t, []tpdu.Departure{{Err: tpdu.NewDecodeError("SmsSubmit.ud.udl", 6, tpdu.ErrInvalid)}}, ds)
+	// A whole seven-octet header fits in eight septets.
+	ds, err = p.Inspect(unhex(t, "41 00 00 91 00 00 08 06 08 04 00 01 02 01"))
+	require.NoError(t, err)
+	require.Empty(t, ds)
+}
+
+func TestInspectReservedPIBudget(t *testing.T) {
+	for _, terminated := range []bool{false, true} {
+		src := append([]byte{0, 0x80}, bytes.Repeat([]byte{0x81}, 1<<18)...)
+		if terminated {
+			src = append(src, 1)
+		}
+		p := tpdu.TPDU{Direction: tpdu.MO}
+		want := p.UnmarshalBinary(src)
+		ds, err := p.Inspect(src)
+		require.Equal(t, want, err)
+		require.Equal(t, tpdu.NewDecodeError("SmsDeliverReport.pi", 164, tpdu.ErrOverlength), err)
+		require.Len(t, p.PIExt, 162)
+		require.LessOrEqual(t, len(ds), 165)
+		require.Equal(t, tpdu.Departure{Err: err, Rejected: true}, ds[162])
+		if !terminated {
+			require.Equal(t, tpdu.Departure{Err: tpdu.NewDecodeError("SmsDeliverReport.pi", len(src), tpdu.ErrUnderflow), Rejected: true}, ds[len(ds)-1])
+		}
 	}
 }

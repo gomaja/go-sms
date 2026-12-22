@@ -343,9 +343,19 @@ func (ci ConcatInfo) Valid() bool {
 		ci.Seqno >= 1 && ci.Seqno <= ci.Total
 }
 
+type charsetSet [charset.End]bool
+
+func (set *charsetSet) add(ids []int) {
+	for _, n := range ids {
+		if n >= charset.Start && n < charset.End {
+			set[n] = true
+		}
+	}
+}
+
 type udDecodeConfig struct {
-	locking map[int]bool
-	shift   map[int]bool
+	locking charsetSet
+	shift   charsetSet
 }
 
 // UDDecodeOption provides behavioural modifiers for DecodeUserData,
@@ -378,23 +388,19 @@ func DecodeUserData(ud UserData, udh UserDataHeader, alpha Alphabet, options ...
 	case Alpha7Bit:
 		fallthrough
 	default:
-		cfg := udDecodeConfig{locking: map[int]bool{}, shift: map[int]bool{}}
+		var cfg udDecodeConfig
 		for _, option := range options {
 			cfg = option.applyDecodeOption(cfg)
 		}
-		options := []gsm7.DecoderOption{}
-		if nli, ok := udh.nationalLanguage(IEINationalLanguageLockingShift, cfg.locking); ok {
-			options = append(options, gsm7.WithCharset(nli))
-		}
-		if nli, ok := udh.nationalLanguage(IEINationalLanguageSingleShift, cfg.shift); ok {
-			options = append(options, gsm7.WithExtCharset(nli))
-		}
-		return gsm7.Decode(ud, options...)
+		locking := udh.nationalLanguage(IEINationalLanguageLockingShift, cfg.locking)
+		shift := udh.nationalLanguage(IEINationalLanguageSingleShift, cfg.shift)
+		return gsm7.Decode(ud, gsm7.WithCharset(locking), gsm7.WithExtCharset(shift))
 	}
 }
 
 // nationalLanguage returns the NLI of the last national language IE with the
-// given id whose NLI identifies a language and is in the supported set.
+// given id, exactly one data octet and a supported language. If there is
+// none, the default table applies.
 //
 // An IE indicating "a reserved value or a value that is not supported by the
 // receiving entity" is ignored, as per 3GPP TS 23.038 Section 6.2.1.2.5, i.e.
@@ -402,18 +408,18 @@ func DecodeUserData(ud UserData, udh UserDataHeader, alpha Alphabet, options ...
 // and of the remaining IEs "the last occurrence of the IE" is used. NLI 0 is
 // reserved (3GPP TS 23.038 Table 6.2.1.2.4.1), so it is ignored even if
 // charset.Default is in the supported set.
-func (udh UserDataHeader) nationalLanguage(id byte, supported map[int]bool) (int, bool) {
+func (udh UserDataHeader) nationalLanguage(id byte, supported charsetSet) int {
 	for i := len(udh) - 1; i >= 0; i-- {
 		ie := udh[i]
-		if ie.ID != id || len(ie.Data) < 1 {
+		if ie.ID != id || len(ie.Data) != 1 {
 			continue
 		}
 		nli := int(ie.Data[0])
 		if nli >= charset.Start && nli < charset.End && supported[nli] {
-			return nli, true
+			return nli
 		}
 	}
-	return 0, false
+	return charset.Default
 }
 
 type udEncodeConfig struct {
@@ -437,10 +443,8 @@ type CharsetOption struct {
 }
 
 func (o CharsetOption) applyDecodeOption(d udDecodeConfig) udDecodeConfig {
-	for _, n := range o.nli {
-		d.locking[n] = true
-		d.shift[n] = true
-	}
+	d.locking.add(o.nli)
+	d.shift.add(o.nli)
 	return d
 }
 
@@ -459,9 +463,7 @@ type LockingCharsetOption struct {
 }
 
 func (o LockingCharsetOption) applyDecodeOption(d udDecodeConfig) udDecodeConfig {
-	for _, n := range o.nli {
-		d.locking[n] = true
-	}
+	d.locking.add(o.nli)
 	return d
 }
 
@@ -479,9 +481,7 @@ type ShiftCharsetOption struct {
 }
 
 func (o ShiftCharsetOption) applyDecodeOption(d udDecodeConfig) udDecodeConfig {
-	for _, n := range o.nli {
-		d.shift[n] = true
-	}
+	d.shift.add(o.nli)
 	return d
 }
 
@@ -536,12 +536,8 @@ func (o DefaultCharsetOption) applyEncodeOption(e udEncodeConfig) udEncodeConfig
 	return e
 }
 
-// applyDecodeOption replaces the maps rather than clearing them, as they may
-// be shared with the config an earlier option returned.
-func (o DefaultCharsetOption) applyDecodeOption(d udDecodeConfig) udDecodeConfig {
-	d.locking = map[int]bool{}
-	d.shift = map[int]bool{}
-	return d
+func (DefaultCharsetOption) applyDecodeOption(udDecodeConfig) udDecodeConfig {
+	return udDecodeConfig{}
 }
 
 // WithCharset adds character sets available to encode or decode.

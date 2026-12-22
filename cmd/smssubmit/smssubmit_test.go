@@ -170,3 +170,10 @@ func TestMainProcess(t *testing.T) {
 		assert.Contains(t, stderr.String(), p.stderr, "%v", p.args)
 	}
 }
+
+func TestBarePlus(t *testing.T) {
+	var out, diag bytes.Buffer
+	require.Equal(t, 2, run([]string{"-number", "+", "-message", "test"}, &out, &diag))
+	require.Empty(t, out.String())
+	require.Contains(t, diag.String(), "Usage:")
+}

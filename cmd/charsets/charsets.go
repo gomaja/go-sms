@@ -37,7 +37,11 @@ func main() {
 func run(stdout, stderr io.Writer) int {
 	w := bufio.NewWriter(stdout)
 	for nli := charset.Default; nli <= charset.Urdu; nli++ {
-		_, _ = fmt.Fprintf(w, "%s Locking (NLI=%d)\n", charsetName[nli], nli)
+		suffix := ""
+		if nli == charset.Spanish {
+			suffix = ", Basic default"
+		}
+		_, _ = fmt.Fprintf(w, "%s Locking (NLI=%d%s)\n", charsetName[nli], nli, suffix)
 		if err := Display(w, charset.NewDecoder(nli)); err != nil {
 			_, _ = fmt.Fprintf(stderr, "charsets: %v\n", err)
 			return 1

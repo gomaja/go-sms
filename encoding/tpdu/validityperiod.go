@@ -145,23 +145,21 @@ func (v *ValidityPeriod) MarshalBinary() ([]byte, error) {
 
 // UnmarshalBinary unmarshals a ValidityPeriod stored in the given format.
 //
-// Returns the number of bytes read from the src, and any error detected during
-// the unmarshalling.
+// It clears the receiver before decoding. A truncated fixed-width field
+// returns zero bytes consumed and ErrUnderflow.
 func (v *ValidityPeriod) UnmarshalBinary(src []byte, vpf ValidityPeriodFormat) (int, error) {
 	return v.unmarshalBinary(src, vpf, nil)
 }
 
 func (v *ValidityPeriod) unmarshalBinary(src []byte, vpf ValidityPeriodFormat, r *decodeRecorder) (int, error) {
-	v.Format = VpfNotPresent
+	*v = ValidityPeriod{}
 	switch vpf {
 	case VpfAbsolute:
-		t := Timestamp{}
-		err := t.unmarshalBinary(src, r)
-		if err == nil {
-			v.Time = t
-			v.Format = vpf
+		if err := v.Time.unmarshalBinary(src, r); err != nil {
+			return 0, err
 		}
-		return 7, err
+		v.Format = vpf
+		return 7, nil
 	case VpfEnhanced:
 		return v.unmarshalVPEnhanced(src, r)
 	case VpfRelative:
@@ -265,19 +263,18 @@ func (v *ValidityPeriod) unmarshalVPEnhanced(src []byte, r *decodeRecorder) (int
 		for idx := 0; idx < 3; idx++ {
 			i[idx], err = bcd.Decode(src[vi+idx])
 			if err != nil {
-				e := NewDecodeError("enhanced", vi, err)
+				e := NewDecodeError("enhanced", vi+idx, err)
 				if r.reject(e) {
 					return vi + 3, e
 				}
 				bad = true
+			} else if idx > 0 && i[idx] > 59 {
+				e := NewDecodeError("enhanced", vi+idx, ErrInvalid)
+				if r.reject(e) {
+					return vi, e
+				}
+				bad = true
 			}
-		}
-		if i[1] > 59 || i[2] > 59 {
-			e := NewDecodeError("enhanced", vi, ErrInvalid)
-			if r.reject(e) {
-				return vi, e
-			}
-			bad = true
 		}
 		d = time.Duration(i[0])*time.Hour + time.Duration(i[1])*time.Minute + time.Duration(i[2])*time.Second
 	}

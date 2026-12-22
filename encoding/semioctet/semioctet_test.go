@@ -294,3 +294,32 @@ func TestErrInvalidOctet(t *testing.T) {
 		t.Run(fmt.Sprintf("%x", p), f)
 	}
 }
+
+func TestAppendEncode(t *testing.T) {
+	for _, tc := range []struct {
+		src  string
+		want []byte
+	}{
+		{"", []byte{0xab}}, {"012", []byte{0xab, 0x10, 0xf2}}, {"*#abc", []byte{0xab, 0xba, 0xdc, 0xfe}},
+	} {
+		for _, capacity := range []int{1, len(tc.want)} {
+			dst := make([]byte, 1, capacity)
+			dst[0] = 0xab
+			got, err := semioctet.AppendEncode(dst, []byte(tc.src))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		}
+	}
+	for i := 0; i < 256; i++ {
+		d := byte(i)
+		if strings.IndexByte("0123456789*#abc", d) >= 0 {
+			continue
+		}
+		buf := [4]byte{0xab, 0xcd, 0xef, 0xff}
+		before := buf
+		got, err := semioctet.AppendEncode(buf[:1], []byte{'1', '2', '3', d})
+		require.Equal(t, semioctet.ErrInvalidDigit(d), err)
+		require.Equal(t, before, buf)
+		require.Equal(t, before[:1], got)
+	}
+}

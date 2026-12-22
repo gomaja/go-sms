@@ -1603,3 +1603,23 @@ func TestCharsetOptionsCopyIdentifiers(t *testing.T) {
 	assert.Equal(t, tpdu.Alpha7Bit, alpha)
 	assert.Equal(t, tpdu.InformationElement{ID: tpdu.IEINationalLanguageSingleShift, Data: []byte{byte(charset.Turkish)}}, udh[0])
 }
+
+func TestMalformedNationalLanguageDoesNotOverride(t *testing.T) {
+	// TS 23.040 §§9.2.3.24.15–16 specify a single data octet in both IEs.
+	raw := unhex(t, "0e 25 01 01 24 01 01 25 02 02 00 24 02 02 00")
+	var udh tpdu.UserDataHeader
+	_, err := udh.UnmarshalBinary(raw)
+	require.NoError(t, err)
+	for _, opts := range [][]tpdu.UDDecodeOption{
+		{tpdu.WithAllCharsets},
+		{tpdu.WithCharset(-1, 1, 2, charset.End)},
+		{tpdu.WithLockingCharset(1, 2, -1), tpdu.WithShiftCharset(1, 2, 255)},
+	} {
+		got, err := tpdu.DecodeUserData(tpdu.UserData{7, 0x1b, 0x69}, udh, tpdu.Alpha7Bit, opts...)
+		require.NoError(t, err)
+		require.Equal(t, "ıı", string(got))
+	}
+	b, err := udh.MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, raw, b)
+}

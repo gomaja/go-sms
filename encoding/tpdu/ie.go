@@ -539,10 +539,9 @@ func (r *ieDataReader) address() Address {
 		return a
 	}
 	// Let Address report invalid lengths, preserving its nested error.
-	if int(r.data[start]) <= maxAddressLength {
-		if r.take(2+(int(r.data[start])+1)/2) == nil {
-			return a
-		}
+	prefix, limit := addressLayout(TypeOfNumber(r.data[start+1] >> 4 & 7))
+	if l := int(r.data[start]); l <= limit && r.take(prefix+(l+1)/2) == nil {
+		return a
 	}
 	_, err := a.UnmarshalBinary(r.data[start:])
 	if err != nil {

@@ -477,3 +477,18 @@ func FuzzSMSCAddressUnmarshalBinary(f *testing.F) {
 		assert.Equal(t, b, b2)
 	})
 }
+
+func TestSMSCAddressLimitsAndFraming(t *testing.T) {
+	a := smscFromNumber("!" + strings.Repeat("1", 1<<20))
+	_, err := a.MarshalBinary()
+	require.Equal(t, tpdu.NewEncodeError("addr", tpdu.ErrOverlength), err)
+	// The SMSC length counts octets and includes a single TOA, even for 0xf1.
+	a.Address = tpdu.Address{TOA: 0xf1, ExtendedTOA: 0x90, Addr: "112*"}
+	wire, err := a.MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, []byte{3, 0xf1, 0x11, 0xa2}, wire)
+	n, err := a.UnmarshalBinary(wire)
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
+	require.Equal(t, tpdu.Address{TOA: 0xf1, Addr: "112*"}, a.Address)
+}

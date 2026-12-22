@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gomaja/go-sms/encoding/tpdu"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -206,4 +207,16 @@ func TestMainProcess(t *testing.T) {
 		assert.True(t, strings.HasPrefix(stdout.String(), p.stdout), "%v: %q", p.args, stdout.String())
 		assert.Contains(t, stderr.String(), p.stderr, "%v", p.args)
 	}
+}
+
+func TestRemainingUsesLastCapacity(t *testing.T) {
+	p, err := tpdu.NewSubmit(tpdu.Dcs8BitData, tpdu.WithUDH(tpdu.UserDataHeader{{ID: 0x70}}))
+	require.NoError(t, err)
+	parts, err := p.Segment(make([]byte, 265))
+	require.NoError(t, err)
+	require.Len(t, parts, 2)
+	c := countSegments(parts)
+	require.Equal(t, 132, c.Pdulen)
+	require.Equal(t, 133, c.Llen)
+	require.Equal(t, 1, c.Remaining)
 }

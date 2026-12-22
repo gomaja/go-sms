@@ -59,6 +59,9 @@ const maxSMSCAddressLen = 11
 // An address longer than 20 digits returns an error, as its length would not
 // fit the field.
 func (a *SMSCAddress) MarshalBinary() (dst []byte, err error) {
+	if len(a.Addr) > 2*(maxSMSCAddressLen-1) {
+		return nil, tpdu.NewEncodeError("addr", tpdu.ErrOverlength)
+	}
 	addr, err := semioctet.Encode([]byte(a.Addr))
 	if err != nil {
 		return nil, tpdu.NewEncodeError("addr", err)
@@ -70,9 +73,6 @@ func (a *SMSCAddress) MarshalBinary() (dst []byte, err error) {
 		return []byte{0}, nil
 	}
 	l := len(addr) + 1 // in octets and includes the toa
-	if l > maxSMSCAddressLen {
-		return nil, tpdu.NewEncodeError("addr", tpdu.ErrOverlength)
-	}
 	dst = make([]byte, 2, l+1)
 	dst[0] = byte(l)
 	// Bit 7 of the TOA is always 1 (3GPP TS 23.040 Section 9.1.2.5,
@@ -116,7 +116,8 @@ func (a *SMSCAddress) UnmarshalBinary(src []byte) (int, error) {
 	}
 	baddr, n, err := semioctet.Decode(make([]byte, l*2), src[ri:ri+l])
 	ri += n
-	// should never trip - semioctet.Decode can only fail if dst length is odd.
+	// The l*2 bytes accommodate every nibble in the l octets, so even
+	// without fill the decoder cannot run out of room (ErrMissingFill).
 	if err != nil {
 		return ri, tpdu.NewDecodeError("addr", ri-n, err)
 	}
