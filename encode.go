@@ -3,10 +3,12 @@
 package sms
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"sync/atomic"
 
+	"github.com/gomaja/go-sms/encoding/gsm7"
 	"github.com/gomaja/go-sms/encoding/tpdu"
 )
 
@@ -19,9 +21,29 @@ import (
 // by all Encoders created without WithMR or WithConcatRef, as described for
 // NewEncoder, so consecutive calls do not reuse a reference.
 func Encode(msg []byte, options ...EncoderOption) ([]tpdu.TPDU, error) {
-	options = append([]EncoderOption{AsSubmit}, options...)
-	e := NewEncoder(options...)
-	return e.Encode(msg)
+	pdus, _, err := EncodeReport(msg, options...)
+	return pdus, err
+}
+
+// EncodeDiagnostics describes the selected alphabet and national language
+// tables (zero for the defaults). Substitution offsets index the UTF-8 input.
+// Substitutions is nil when the message was encoded losslessly.
+type EncodeDiagnostics struct {
+	Alphabet       tpdu.Alphabet
+	LockingNLI     int
+	SingleShiftNLI int
+	Substitutions  []gsm7.Substitution
+}
+
+// EncodeReport encodes as Encode does and reports alphabet selection and
+// any substitutions. The default TPDU is an SMS-SUBMIT.
+func EncodeReport(msg []byte, options ...EncoderOption) ([]tpdu.TPDU, EncodeDiagnostics, error) {
+	var e Encoder
+	AsSubmit.ApplyEncoderOption(&e)
+	for _, option := range options {
+		option.ApplyEncoderOption(&e)
+	}
+	return e.encode(msg)
 }
 
 // The counters shared by the Encoders created without WithMR or
@@ -41,7 +63,8 @@ var (
 //
 // An Encoder is safe for concurrent use by multiple goroutines, provided its
 // fields are not changed once it is in use and its counters are themselves
-// safe for concurrent use, as Counter is.
+// safe for concurrent use, as Counter is. A substitution function must
+// also be safe for concurrent use.
 //
 // The zero value is an Encoder of SMS-DELIVER TPDUs, with the default
 // options, that draws from the counters shared by Encoders, as NewEncoder
@@ -49,12 +72,14 @@ var (
 type Encoder struct {
 	// options for encoding UD
 	eopts []tpdu.UDEncodeOption
+	sub   func(rune) rune
 
 	// options for segmentation
 	sopts []tpdu.SegmentationOption
 
 	// The template TPDU for encoding.
-	pdu tpdu.TPDU
+	pdu            tpdu.TPDU
+	sharedTemplate bool // clone before an option can edit shared buffers
 
 	err error
 
@@ -97,15 +122,27 @@ func NewEncoder(options ...EncoderOption) *Encoder {
 	for _, option := range options {
 		option.ApplyEncoderOption(&e)
 	}
-	// The options may hold slices the caller goes on to change.
-	e.pdu = e.pdu.Clone()
+	e.ownTemplate()
+	e.defaultCounters()
+	return &e
+}
+
+// An option can retain or supply mutable slices. Detach those at construction
+// and before exposing them to a subsequent in-place template edit.
+func (e *Encoder) ownTemplate() {
+	if e.sharedTemplate {
+		e.pdu = e.pdu.Clone()
+		e.sharedTemplate = false
+	}
+}
+
+func (e *Encoder) defaultCounters() {
 	if e.MsgCount == nil {
 		e.MsgCount = sharedMR
 	}
 	if e.ConcatRef == nil {
 		e.ConcatRef = sharedConcatRef
 	}
-	return &e
 }
 
 // Encode builds a set of TPDUs containing the message.
@@ -138,6 +175,10 @@ func NewEncoder(options ...EncoderOption) *Encoder {
 //     message is not valid UTF-8, and ErrDcsConflict if the DCS cannot
 //     indicate the alphabet.
 //
+// WithSubstitute and WithSubstituteFunc replace UTF-16 fallback with
+// substitution in the default GSM7 tables. They return ErrSubstituteUnsupported
+// for a template that takes already encoded octets.
+//
 // The Encoder does not compress, so ErrCompressedUserData is returned if the
 // DCS of the template, or the DCS the Encoder would send, indicates compressed
 // data, as defined in 3GPP TS 23.038 Section 4.
@@ -163,81 +204,98 @@ func NewEncoder(options ...EncoderOption) *Encoder {
 // The TPDUs returned share no mutable memory with the Encoder, its template
 // or the message, so the caller may change them, and reuse the message.
 func (e Encoder) Encode(msg []byte, options ...EncoderOption) ([]tpdu.TPDU, error) {
-	// e is a copy, but its slices share their backing arrays with the
-	// Encoder, which may be in use by other goroutines, so appending to them
-	// must allocate.
-	e.eopts = slices.Clip(e.eopts)
-	e.sopts = slices.Clip(e.sopts)
-	if len(options) > 0 {
-		e.pdu = e.pdu.Clone()
+	pdus, _, err := e.EncodeReport(msg, options...)
+	return pdus, err
+}
+
+// EncodeReport encodes as Encoder.Encode does and reports alphabet selection
+// and any substitutions. On error it returns no TPDUs and zero diagnostics.
+func (e Encoder) EncodeReport(msg []byte, options ...EncoderOption) ([]tpdu.TPDU, EncodeDiagnostics, error) {
+	if len(options) != 0 {
+		// The value receiver shares its slices with the reusable encoder.
+		// Only an option editing the TPDU needs a private template.
+		e.sharedTemplate = true
+		e.eopts = slices.Clip(e.eopts)
+		e.sopts = slices.Clip(e.sopts)
+		for _, option := range options {
+			option.ApplyEncoderOption(&e)
+		}
 	}
-	for _, option := range options {
-		option.ApplyEncoderOption(&e)
-	}
+	return e.encode(msg)
+}
+
+func (e *Encoder) encode(msg []byte) ([]tpdu.TPDU, EncodeDiagnostics, error) {
 	if e.err != nil {
-		return nil, e.err
+		return nil, EncodeDiagnostics{}, e.err
 	}
-	// A nil counter, from a per call option, a zero value or literal
-	// Encoder, or a field cleared after NewEncoder, is the shared counter,
-	// as for NewEncoder, rather than the fixed reference and TP-MR of the
-	// template that tpdu.TPDU.Segment uses without one. e is a copy, so the
-	// Encoder is not changed.
-	if e.MsgCount == nil {
-		e.MsgCount = sharedMR
+	e.defaultCounters()
+	alpha := e.pdu.Alphabet()
+	raw := alpha == tpdu.Alpha8Bit || alpha == tpdu.AlphaUCS2
+	if raw && e.sub != nil {
+		return nil, EncodeDiagnostics{}, ErrSubstituteUnsupported
 	}
-	if e.ConcatRef == nil {
-		e.ConcatRef = sharedConcatRef
+	if e.pdu.SmsType() != tpdu.SmsCommand && e.pdu.DCS.Compressed() {
+		return nil, EncodeDiagnostics{}, ErrCompressedUserData
 	}
-	pdus, err := e.segment(msg)
+	report := EncodeDiagnostics{Alphabet: alpha}
+	if !raw {
+		var err error
+		msg, err = e.encodeText(msg, &report)
+		if err != nil {
+			return nil, EncodeDiagnostics{}, err
+		}
+	}
+	// Segment validates the whole message before drawing either counter.
+	opts := append(slices.Clip(e.sopts), tpdu.WithMR(e.MsgCount), tpdu.WithConcatRef(e.ConcatRef))
+	pdus, err := e.pdu.Segment(msg, opts...)
+	if err != nil {
+		return nil, EncodeDiagnostics{}, err
+	}
+	for i := range pdus {
+		// Segment caps each disjoint UD at its length. Encoded text already
+		// belongs to this call, so only raw caller data needs another copy.
+		if raw {
+			pdus[i] = pdus[i].Clone()
+		} else {
+			data := pdus[i].UD
+			pdus[i].UD = nil
+			pdus[i] = pdus[i].Clone()
+			pdus[i].UD = data
+		}
+	}
+	return pdus, report, nil
+}
+
+func (e *Encoder) encodeText(msg []byte, report *EncodeDiagnostics) ([]byte, error) {
+	data, udh, alpha, subs, err := tpdu.EncodeUserDataReport(msg, e.sub, e.eopts...)
 	if err != nil {
 		return nil, err
 	}
-	// The segments share the template UDH and the message, or its GSM7
-	// coding, whose segments share one backing array.
-	for i := range pdus {
-		pdus[i] = pdus[i].Clone()
+	dcs, err := e.pdu.DCS.WithAlphabet(alpha)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrDcsConflict, err)
 	}
-	return pdus, nil
-}
-
-// segment codes the message, if required, and segments it into TPDUs.
-func (e *Encoder) segment(msg []byte) ([]tpdu.TPDU, error) {
-	// The Encoder does not compress, so it cannot provide the compressed
-	// data such a DCS indicates.
-	if e.pdu.SmsType() != tpdu.SmsCommand && e.pdu.DCS.Compressed() {
+	// A reserved coding is read as 0x00, but setting its alphabet
+	// can make its compression bit count (3GPP TS 23.038 §4).
+	if dcs.Compressed() {
 		return nil, ErrCompressedUserData
 	}
-	sopts := append(e.sopts, tpdu.WithMR(e.MsgCount), tpdu.WithConcatRef(e.ConcatRef))
-	// take the alphabet of the template TPDU as a hint, which, for an
-	// SMS-COMMAND, is always 8 bit...
-	alpha := e.pdu.Alphabet()
-	switch alpha {
-	case tpdu.Alpha8Bit, tpdu.AlphaUCS2:
-		return e.pdu.Segment(msg, sopts...)
-	default:
-		// encode as GSM7, or failing that UCS2...
-		d, udh, alpha, err := tpdu.EncodeUserData(msg, e.eopts...)
-		if err != nil {
-			return nil, err
-		}
-		dcs, err := e.pdu.DCS.WithAlphabet(alpha)
-		if err != nil {
-			return nil, ErrDcsConflict
-		}
-		// A reserved coding in the template is read as 0x00, which is not
-		// compressed, but setting its alphabet makes its other bits count,
-		// so the DCS that is sent must be checked too.
-		if dcs.Compressed() {
-			return nil, ErrCompressedUserData
-		}
-		if dcs != e.pdu.DCS {
-			e.pdu.SetDCS(byte(dcs))
-		}
-		if h, changed := withNationalLanguage(e.pdu.UDH, udh); changed {
-			e.pdu.SetUDH(h)
-		}
-		return e.pdu.Segment(d, sopts...)
+	if dcs != e.pdu.DCS {
+		e.pdu.SetDCS(byte(dcs))
 	}
+	if h, changed := withNationalLanguage(e.pdu.UDH, udh); changed {
+		e.pdu.SetUDH(h)
+	}
+	report.Alphabet, report.Substitutions = alpha, subs
+	for _, ie := range udh {
+		switch ie.ID {
+		case tpdu.IEINationalLanguageLockingShift:
+			report.LockingNLI = int(ie.Data[0])
+		case tpdu.IEINationalLanguageSingleShift:
+			report.SingleShiftNLI = int(ie.Data[0])
+		}
+	}
+	return data, nil
 }
 
 // withNationalLanguage returns the template UDH with its national language
@@ -249,15 +307,19 @@ func (e *Encoder) segment(msg []byte) ([]tpdu.TPDU, error) {
 // result is nil, unless the template UDH was empty but not nil and had no IE
 // to remove, as that is then unchanged.
 func withNationalLanguage(udh, nl tpdu.UserDataHeader) (tpdu.UserDataHeader, bool) {
+	if len(nl) == 0 {
+		_, locking := udh.IE(tpdu.IEINationalLanguageLockingShift)
+		_, shift := udh.IE(tpdu.IEINationalLanguageSingleShift)
+		if !locking && !shift {
+			return udh, false
+		}
+	}
 	h := make(tpdu.UserDataHeader, 0, len(udh)+len(nl))
 	for _, ie := range udh {
 		if ie.ID != tpdu.IEINationalLanguageLockingShift &&
 			ie.ID != tpdu.IEINationalLanguageSingleShift {
 			h = append(h, ie)
 		}
-	}
-	if len(h) == len(udh) && len(nl) == 0 {
-		return udh, false
 	}
 	h = append(h, nl...)
 	if len(h) == 0 {

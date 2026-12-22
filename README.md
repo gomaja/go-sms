@@ -38,49 +38,52 @@ above.
 
 ## Standards scope
 
-The core TPDU and field encoders track 3GPP TS 23.040 V20.0.0 and
-3GPP TS 23.038 V20.0.0. PDU mode framing for modem exchange tracks
-3GPP TS 27.005 V19.0.0. International number type handling follows the
-address format in 3GPP TS 23.040, with ISDN/E.164 numbering-plan values
-aligned to ITU-T E.164 (02/2026). A number given as a string is international
-only if it starts with '+', and is otherwise of unknown type, following the
-default type of address of 3GPP TS 27.005 Section 3.1.
+The TPDU and alphabet codecs target **3GPP TS 23.040 V20.1.0** and
+**3GPP TS 23.038 V20.0.0**. SIM/USIM Toolkit header handling follows
+**3GPP TS 31.115 V19.0.0** §4. Modem PDU mode framing follows
+**3GPP TS 27.005 V19.0.0**.
 
-The `encoding/cbs` package covers the CBS Data Coding Scheme in
-3GPP TS 23.038 V20.0.0 Section 5 and provides USSD text helpers, including
-its language indications. TS 29.002 V19.1.0 Section 17.7.4 defines the USSD
-data coding scheme by reference to this CBS scheme. Cell Broadcast message
-pages (TS 23.041) are not implemented; USSD length limits are left to the caller.
+- A leading `+` selects an international number. Other strings default to
+  unknown type (TS 27.005 §3.1). ISDN numbering-plan values follow ITU-T
+  E.164 (02/2026).
+- Extended Type-of-Address uses a second octet for `tpdu.TonExtension`,
+  leaving 18 semi-octets for the address.
+  `tpdu.NewEmergencyAddress(number, category)` builds an emergency response
+  centre TP-DA with a `*` delimiter.
+  At least one decimal component is required. This covers address encoding
+  only. Emergency service selection and routing belong to the network
+  (TS 23.040 §§9.1.2.5 and 9.2.3.8).
+- `encoding/cbs` covers the CBS Data Coding Scheme and USSD text helpers,
+  including language indications (TS 23.038 §5 and TS 29.002 V19.1.0
+  §17.7.4). The caller enforces USSD length limits.
 
-The package does not implement the RP/CP transport procedures in
-3GPP TS 24.011, SMS over IP in 3GPP TS 24.341, or the `sms:` URI scheme in
-RFC 5724.
-
-Compressed TP-UD content signalled by the TP-DCS compression bit is rejected by
-the high-level message decoder until 3GPP TS 23.042 decompression is
-implemented.
+The library excludes TS 23.042 compression, full EMS authoring, TS 23.041
+CBS pages, TS 24.011 RP/CP transport, TS 24.341 SMS over IP and RFC 5724
+`sms:` URIs. The high-level encoder and decoder return
+`sms.ErrCompressedUserData` for compressed TP-UD.
 
 ## Features
 
 Supports the following functionality:
 
-- Creation of SMS TPDUs from UTF-8 strings, including emoji's 😁
+- Creation of SMS TPDUs from UTF-8 strings, including emoji 😁
 - Segmentation of long messages into several concatenated SMS-SUBMIT or SMS-DELIVER TPDUs
 - Automatic selection of alphabet and language when encoding
-- Decoding of SMS TPDUs into UTF-8 strings
+- Decoding of text to UTF-8 and binary data to raw octets
 - Reassembly of concatenated SMS TPDUs into a long message
 - Support for all GSM character sets
 - Encoding and decoding SMS TPDUs in PDU mode for exchange with GSM modems
 
 ## Usage
 
-The examples below are compiled as part of the tests, in
+The examples below are compiled and exercised by the tests in
 [internal/readme](internal/readme/readme.go), so they match the API. They use
 these imports:
 
 ```go
 import (
 	"log"
+	"log/slog"
 	"time"
 
 	"github.com/gomaja/go-sms"
@@ -155,6 +158,62 @@ func counters(lastUsedTPMR int) *sms.Encoder {
 }
 ```
 
+### Alphabet selection and substitutions
+
+`sms.EncodeReport` and `Encoder.EncodeReport` return the TPDUs plus the
+chosen alphabet, locking and single-shift language identifiers (zero for
+default tables), and any substitutions. The encoder validates UTF-8 and
+tries lossless GSM7 first, including enabled national tables. Its usual
+fallback is big-endian UTF-16 under the UCS2 DCS.
+
+Use `WithSubstitute` only when changing the text is acceptable. If no enabled
+table can represent the whole message, the encoder makes one pass with the
+default alphabet and extension table. `WithSubstituteFunc` chooses a substitute
+per unencodable rune. Passing nil restores UTF-16 fallback. The callback
+must be safe for concurrent calls on a shared encoder. Each substitution
+includes the original UTF-8 byte offset and both runes, so the report can
+contain message content.
+
+```go
+func encodeWithReport(msg []byte) ([]tpdu.TPDU, sms.EncodeDiagnostics, error) {
+	return sms.EncodeReport(msg, sms.To("12345"),
+		sms.WithCharset(charset.Turkish), sms.WithSubstitute('?'))
+}
+```
+
+Binary, explicit UCS2 and SMS-COMMAND templates take already encoded
+octets and return `sms.ErrSubstituteUnsupported` if substitution is enabled.
+Encoding errors consume neither TP-MR nor concatenation references.
+
+### Templates and user data headers
+
+Use `tpdu.NewSubmit`, `NewDeliver`, `NewCommand`, `NewStatusReport`,
+`NewSubmitReport` or `NewDeliverReport` to construct a TPDU of the
+corresponding type. Submit and deliver reports default to RP-ACK. For
+RP-ERROR, pass `tpdu.RPError` and set `FCS`. Use `TPDU.Clone()` for an
+independent copy, including header values and retained wire data.
+
+SIM/USIM Toolkit security header identifiers span `0x70`–`0x7f`. Command
+Packet (`0x70`) and Response Packet (`0x71`) IEs have empty data. When the
+application expects a UICC Response Packet despite a clear TP-UDHI, pass
+the complete TP-UD starting at TP-UDHL to `tpdu.ParseUserDataAssumingHeader`.
+It validates the header and returns the payload as a slice of the input.
+The caller identifies and processes the packet (TS 31.115 §§4.1–4.5).
+
+For multipart SMS-SUBMIT and SMS-DELIVER, `TPDU.Segment` adds the
+concatenation IE itself, placing it first for Toolkit messages. Only the
+first segment carries Toolkit security headers or a Reply Address. Port
+addressing repeats. EMS and E-Mail Header IEs require segment-specific
+construction, so automatic splitting rejects them. Replace any ignored
+raw header with `SetUDH` before splitting (TS 23.040 §§9.2.3.24.7,
+9.2.3.24.10 and 9.2.3.24.11).
+
+For manual segmentation, `UserDataHeader.ContinuationHeader()` copies the
+template without first-segment-only IEs. Allow for the concatenation IE
+in both capacities. `tpdu.SplitUserDataWithLimits(ud, alpha, first, next)`
+uses unpacked septets for GSM7 and octets otherwise. It keeps escapes and
+surrogate pairs intact. The returned chunks share the input buffer.
+
 ### Unmarshal
 
 Reassembling received TPDUs into a complete message is a multi-step process.
@@ -183,6 +242,22 @@ into a complete message using *sms.Decode*:
 ```go
 func decodeMany(tpdus []*tpdu.TPDU) ([]byte, error) {
 	return sms.Decode(tpdus)
+}
+```
+
+Text decodes to UTF-8. Binary (`tpdu.Alpha8Bit`) and SMS-COMMAND data
+remain raw octets. `sms.DecodeReport` returns the same bytes and lists only
+segments with replacements. Segment numbers start at one. Offsets start at
+zero in each original UD, counting unpacked GSM7 septets or UCS2 bytes.
+`SplitSurrogates` records both locations of a pair spanning segments.
+Empty UCS2 segments preserve a pending high surrogate. An unpaired high
+surrogate is attributed to its original segment. For a single unpacked UD,
+`tpdu.DecodeUserDataReport` exposes the underlying codec diagnostics. `tpdu.EncodeUserDataReport` provides
+the corresponding encoder diagnostics before segmentation.
+
+```go
+func decodeWithReport(parts []*tpdu.TPDU) ([]byte, sms.DecodeDiagnostics, error) {
+	return sms.DecodeReport(parts)
 }
 ```
 
@@ -254,6 +329,36 @@ func collector() *sms.Collector {
 }
 ```
 
+### Monitoring reassembly
+
+`Collector.Stats()` returns an allocation-free snapshot of active pipes,
+held segments, peak occupancy, completions, single messages, expirations
+by reason, duplicates and other rejections. An expiration counts when a
+pipe leaves the collector, even while its handler is running. A completing
+segment consumes no extra slot. A full collector can evict the incoming
+segment's own pipe and start it again. A nonpositive timeout or limit
+disables that bound. The limit counts held segments only. Snapshot copies
+and data retained by handlers use additional memory.
+
+`Collector.Pipes()` deep-copies pending TPDUs in pipe creation order.
+Each pipe records `CreatedAt`, a fixed `ExpiresAt` (zero with timeouts
+disabled), and `Received`. `Missing()` returns the missing one-based sequence
+numbers in order. Call `Close()` to stop timers and wait for handlers.
+Handlers can run concurrently and must never call `Close()` themselves.
+
+Log `TPDU.Summary()`, `Pipe.Summary()` and `Collector.Stats()` with
+`log/slog`. They omit addresses, references and payloads. Treat the full
+TPDU, pipe and codec reports as sensitive.
+
+```go
+func logProgress(c *sms.Collector, pdu *tpdu.TPDU) {
+	slog.Info("SMS received", "tpdu", pdu.Summary(), "collector", c.Stats())
+	for _, pipe := range c.Pipes() {
+		slog.Debug("Awaiting segments", "pipe", pipe.Summary(), "missing", pipe.Missing())
+	}
+}
+```
+
 ### Options
 
 The core API is aimed at the most common use cases, those performed to the
@@ -308,6 +413,8 @@ Option | Category | Description
 *WithReassemblyLimit(n)*|Collector|Limit the number of segments held, abandoning the oldest reassemblies (default 4096, 0 for none)
 *WithExpiryHandler(handler)*|Collector|Pass the segments of each abandoned reassembly to the handler, with the reason
 *WithOriginator(originator)*|Collect|Identify the originator of an SMS-SUBMIT, which Collect requires
+*WithSubstitute(r)*|Encode|Use a constant GSM7 replacement if lossless GSM7 fails
+*WithSubstituteFunc(f)*|Encode|Choose each replacement with f, or pass nil to restore UTF-16 fallback
 *WithTemplate(tpdu)*|Encode|Use the provided TPDU as the template for encoded TPDUs.
 *WithTemplateOption(tpdu.Option)*|Encode|Apply the provided option to the template TPDU during encoding.
 *To(number)*|Encode|Set the DA of the encoded TPDU to the number provided, which is international (TOA 0x91) if it starts with '+', and otherwise of unknown type (TOA 0x81), as for a short code or a national number

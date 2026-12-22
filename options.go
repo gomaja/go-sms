@@ -23,6 +23,25 @@ type UnmarshalOption interface {
 	ApplyUnmarshalOption(*UnmarshalConfig)
 }
 
+// WithSubstitute uses r for each unencodable rune when no enabled GSM7
+// table can encode the whole message. See WithSubstituteFunc.
+func WithSubstitute(r rune) EncoderOption {
+	return WithSubstituteFunc(func(rune) rune { return r })
+}
+
+// WithSubstituteFunc enables a single substitution pass using the default
+// GSM7 alphabet and extension table instead of falling back to UTF-16.
+// A nil function restores UTF-16 fallback. The substitute must itself be
+// encodable. Binary, SMS-COMMAND and UCS2 templates reject substitution.
+// The function must be safe for concurrent use if the Encoder is shared.
+func WithSubstituteFunc(f func(rune) rune) EncoderOption {
+	return substituteOption(f)
+}
+
+type substituteOption func(rune) rune
+
+func (o substituteOption) ApplyEncoderOption(e *Encoder) { e.sub = o }
+
 // WithTemplate specifies the TPDU to be used as the template for encoding.
 func WithTemplate(t tpdu.TPDU) EncoderOption {
 	return tpduTemplate{t}
@@ -34,6 +53,7 @@ type tpduTemplate struct {
 
 func (o tpduTemplate) ApplyEncoderOption(e *Encoder) {
 	e.pdu = o.t.Clone()
+	e.sharedTemplate = false
 }
 
 type templateOption struct {
@@ -43,6 +63,15 @@ type templateOption struct {
 func (o templateOption) ApplyEncoderOption(e *Encoder) {
 	if e.err != nil {
 		return
+	}
+	switch o.Option.(type) {
+	case tpdu.SmsType, tpdu.DCS, tpdu.Direction, tpdu.MessageType, tpdu.RPMessage,
+		tpdu.DAOption, tpdu.OAOption, tpdu.RAOption, tpdu.UDHOption:
+		// Built-in options assign values or replace the UDH with a clone.
+	default:
+		// A custom option can edit a slice in place or supply its own.
+		e.ownTemplate()
+		e.sharedTemplate = true
 	}
 	if err := o.ApplyTPDUOption(&e.pdu); err != nil {
 		e.err = err

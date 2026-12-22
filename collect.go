@@ -4,6 +4,8 @@ package sms
 
 import (
 	"container/list"
+	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -24,11 +26,13 @@ import (
 // The zero value is a Collector with the default settings, as NewCollector
 // returns without options.
 type Collector struct {
-	mu     sync.Mutex // covers pipes, order, held and closed
+	mu     sync.Mutex // protects the reassembly state and statistics
 	pipes  map[pipeKey]*pipe
 	order  list.List // the pipes, in the order they were created
 	held   int       // the number of segments in the pipes
 	closed bool
+	stats  CollectorStats
+	clock  collectorClock
 
 	// timeout and limit are 0 for their default, and negative for none.
 	timeout time.Duration
@@ -45,6 +49,64 @@ type Collector struct {
 
 	// lastID is the id of the last pipe created.
 	lastID uint64
+}
+
+type collectorTimer interface {
+	Stop() bool
+}
+
+type collectorClock interface {
+	Now() time.Time
+	AfterFunc(time.Duration, func()) collectorTimer
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+func (realClock) AfterFunc(d time.Duration, f func()) collectorTimer {
+	return time.AfterFunc(d, f)
+}
+
+// CollectorStats is a snapshot of current occupancy and lifetime counts.
+// Expiry counts are numbers of pipes detached, even without a handler or
+// while a handler is still running. Rejected excludes duplicates.
+type CollectorStats struct {
+	ActivePipes    int
+	HeldSegments   int
+	PeakHeld       int    // largest number of segments held at once
+	Completed      uint64 // completed multipart messages
+	SingleSegment  uint64
+	ExpiredTimeout uint64
+	ExpiredLimit   uint64
+	ExpiredClosed  uint64
+	Duplicates     uint64
+	Rejected       uint64
+}
+
+// Stats returns the collector's counts without copying pipes or allocating.
+func (c *Collector) Stats() CollectorStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.stats
+	s.ActivePipes = len(c.pipes)
+	s.HeldSegments = c.held
+	return s
+}
+
+// LogValue groups the counts without identifying any message or party.
+func (s CollectorStats) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Int("active_pipes", s.ActivePipes),
+		slog.Int("held_segments", s.HeldSegments),
+		slog.Int("peak_held", s.PeakHeld),
+		slog.Uint64("completed", s.Completed),
+		slog.Uint64("single_segment", s.SingleSegment),
+		slog.Uint64("expired_timeout", s.ExpiredTimeout),
+		slog.Uint64("expired_limit", s.ExpiredLimit),
+		slog.Uint64("expired_closed", s.ExpiredClosed),
+		slog.Uint64("duplicates", s.Duplicates),
+		slog.Uint64("rejected", s.Rejected),
+	)
 }
 
 // waitGroup is the part of sync.WaitGroup that a Collector uses.
@@ -148,8 +210,8 @@ func (o expiryHandlerOption) ApplyCollectorOption(c *Collector) {
 // them, and IsCompleteMessage returns false. They belong to the handler.
 //
 // The handler is called from the goroutine that calls Collect or Close, or
-// from one of the Collector's own, and may be called concurrently. It may call Collect
-// and Pipes, but must not call Close, which waits for it to return.
+// from one of the Collector's own, and may be called concurrently. It may call
+// Collect, Pipes and Stats, but must not call Close, which waits for it to return.
 //
 // The handler should not panic. If it does in a call from Collect or Close,
 // the panic reaches their caller, and the reassemblies that call was yet to
@@ -183,6 +245,9 @@ func NewCollector(options ...CollectorOption) *Collector {
 func (c *Collector) init() {
 	if c.pipes != nil {
 		return
+	}
+	if c.clock == nil {
+		c.clock = realClock{}
 	}
 	c.pipes = make(map[pipeKey]*pipe)
 	c.done = make(chan struct{})
@@ -218,6 +283,7 @@ func (c *Collector) Close() {
 	pipes := c.orderedPipes()
 	for _, p := range pipes {
 		c.remove(p)
+		c.stats.ExpiredClosed++
 	}
 	c.mu.Unlock()
 	// Deferred, so that a panic in the handler does not leave the other
@@ -250,10 +316,69 @@ type Pipe struct {
 	// Total is the number of segments of the concatenated message.
 	Total int
 
+	// CreatedAt is when the first segment arrived. ExpiresAt is the fixed
+	// deadline, or zero when reassembly timeouts are disabled.
+	CreatedAt time.Time
+	ExpiresAt time.Time
+	// Received is the number of segments present at snapshot time.
+	Received int
+
 	// Segments holds the segments collected so far, each at the index of its
 	// sequence number less 1, and nil for each segment still missing, so its
 	// length is the Total.
 	Segments []*tpdu.TPDU
+}
+
+// Missing returns the missing one-based sequence numbers in order, or nil
+// if all segments have arrived.
+func (p Pipe) Missing() []int {
+	var missing []int
+	for i, segment := range p.Segments {
+		if segment == nil {
+			missing = append(missing, i+1)
+		}
+	}
+	return missing
+}
+
+// PipeSummary contains only reassembly metadata safe for logging.
+type PipeSummary struct {
+	SmsType      tpdu.SmsType
+	Ref16Bit     bool
+	Total        int
+	Received     int
+	MissingCount int
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+}
+
+// Summary omits addresses, reference numbers and segment data.
+func (p Pipe) Summary() PipeSummary {
+	return PipeSummary{
+		SmsType: p.SmsType, Ref16Bit: p.Ref16Bit, Total: p.Total,
+		Received: p.Received, MissingCount: p.Total - p.Received,
+		CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt,
+	}
+}
+
+// String formats the redacted metadata on one line.
+func (s PipeSummary) String() string {
+	return fmt.Sprintf("%s ref_16_bit=%t total=%d received=%d missing_count=%d created_at=%s expires_at=%s",
+		s.SmsType, s.Ref16Bit, s.Total, s.Received, s.MissingCount,
+		s.CreatedAt.Format(time.RFC3339Nano), s.ExpiresAt.Format(time.RFC3339Nano))
+}
+
+// LogValue groups the redacted metadata for structured logging.
+func (s PipeSummary) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("type", s.SmsType.String()),
+		slog.Bool("ref_16_bit", s.Ref16Bit),
+		slog.Int("total", s.Total),
+		slog.Int("received", s.Received),
+		slog.Int("missing_count", s.MissingCount),
+		slog.Time("created_at", s.CreatedAt),
+		slog.Time("expires_at", s.ExpiresAt),
+	)
 }
 
 // Pipes returns a snapshot of the reassembly pipes, in the order in which
@@ -276,6 +401,9 @@ func (c *Collector) Pipes() []Pipe {
 			Ref:        p.key.ref,
 			Ref16Bit:   p.key.ref16,
 			Total:      p.key.total,
+			CreatedAt:  p.createdAt,
+			ExpiresAt:  p.expiresAt,
+			Received:   p.frags,
 			Segments:   cloneSegments(p.segments),
 		}
 	}
@@ -401,19 +529,23 @@ func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []
 	defer c.mu.Unlock()
 	c.init()
 	if c.closed {
+		c.stats.Rejected++
 		return nil, nil, ErrClosed
 	}
 	if pdu == nil {
+		c.stats.Rejected++
 		return nil, nil, ErrMissingSegment
 	}
 	st := pdu.SmsType()
 	switch st {
 	case tpdu.SmsSubmit:
 		if cfg.originator == "" {
+			c.stats.Rejected++
 			return nil, nil, ErrMissingOriginator
 		}
 	case tpdu.SmsDeliver:
 	default:
+		c.stats.Rejected++
 		return nil, nil, tpdu.ErrUnsupportedSmsType(st)
 	}
 	t := pdu.Clone()
@@ -425,12 +557,14 @@ func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []
 	ci, ok := t.ConcatInfo()
 	if !ok || ci.Total < 2 {
 		// short circuit single segment - no need for a pipe
+		c.stats.SingleSegment++
 		return []*tpdu.TPDU{&t}, nil, nil
 	}
 	key := newPipeKey(&t, cfg.originator, ci)
 	p := c.pipes[key]
 	if p != nil {
 		if p.segments[ci.Seqno-1] != nil {
+			c.stats.Duplicates++
 			return nil, nil, ErrDuplicateSegment
 		}
 		if p.frags+1 == ci.Total {
@@ -438,6 +572,7 @@ func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []
 			// can abandon it. A timer that has fired, but is waiting for the
 			// lock, finds it removed and leaves it.
 			c.remove(p)
+			c.stats.Completed++
 			p.segments[ci.Seqno-1] = &t
 			return p.segments, nil, nil
 		}
@@ -447,6 +582,7 @@ func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []
 	for c.limit > 0 && c.held >= c.limit {
 		oldest := c.order.Front().Value.(*pipe)
 		c.remove(oldest)
+		c.stats.ExpiredLimit++
 		abandoned = append(abandoned, oldest)
 		if oldest == p {
 			p = nil
@@ -456,7 +592,7 @@ func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []
 		c.settling.Add(n)
 	}
 	if p == nil {
-		p = &pipe{key: key, segments: make([]*tpdu.TPDU, ci.Total)}
+		p = &pipe{key: key, createdAt: c.clock.Now(), segments: make([]*tpdu.TPDU, ci.Total)}
 		c.pipes[key] = p
 		p.elem = c.order.PushBack(p)
 		if c.timeout > 0 {
@@ -467,12 +603,14 @@ func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []
 			c.lastID++
 			p.id = c.lastID
 			key, id := p.key, p.id
-			p.timer = time.AfterFunc(c.timeout, func() { c.expire(key, id) })
+			p.expiresAt = p.createdAt.Add(c.timeout)
+			p.timer = c.clock.AfterFunc(c.timeout, func() { c.expire(key, id) })
 		}
 	}
 	p.segments[ci.Seqno-1] = &t
 	p.frags++
 	c.held++
+	c.stats.PeakHeld = max(c.held, c.stats.PeakHeld)
 	return nil, abandoned, nil
 }
 
@@ -487,6 +625,7 @@ func (c *Collector) expire(key pipeKey, id uint64) {
 		return
 	}
 	c.unlink(p)
+	c.stats.ExpiredTimeout++
 	c.mu.Unlock()
 	c.settle(p, ErrReassemblyTimeout)
 }
@@ -544,10 +683,12 @@ func newPipeKey(t *tpdu.TPDU, originator string, ci tpdu.ConcatInfo) pipeKey {
 // pipe is a buffer that contains the individual TPDUs in a concatenation set
 // until the complete set is available or the reassembly is abandoned.
 type pipe struct {
-	id       uint64 // unique within the Collector
-	key      pipeKey
-	elem     *list.Element // in the order of the Collector
-	timer    *time.Timer
-	segments []*tpdu.TPDU
-	frags    int
+	id        uint64 // unique within the Collector
+	key       pipeKey
+	elem      *list.Element // in the order of the Collector
+	timer     collectorTimer
+	createdAt time.Time
+	expiresAt time.Time
+	segments  []*tpdu.TPDU
+	frags     int
 }

@@ -385,17 +385,38 @@ func DecodeUserData(ud UserData, udh UserDataHeader, alpha Alphabet, options ...
 		return []byte(string(m)), err
 	case Alpha8Bit:
 		return ud, nil
-	case Alpha7Bit:
-		fallthrough
 	default:
-		var cfg udDecodeConfig
-		for _, option := range options {
-			cfg = option.applyDecodeOption(cfg)
-		}
-		locking := udh.nationalLanguage(IEINationalLanguageLockingShift, cfg.locking)
-		shift := udh.nationalLanguage(IEINationalLanguageSingleShift, cfg.shift)
-		return gsm7.Decode(ud, gsm7.WithCharset(locking), gsm7.WithExtCharset(shift))
+		d := udh.decoder(options)
+		return d.Decode(ud)
 	}
+}
+
+// DecodeUserDataReport decodes the same unpacked data as DecodeUserData.
+// Replacement offsets index ud. Binary data shares ud and has no replacements.
+// For UCS2 the decoded prefix and any replacements accompany the error from
+// ucs2.DecodeReport, including a final high surrogate awaiting another segment.
+func DecodeUserDataReport(ud UserData, udh UserDataHeader, alpha Alphabet, options ...UDDecodeOption) ([]byte, []gsm7.Replacement, []ucs2.Replacement, error) {
+	switch alpha {
+	case AlphaUCS2:
+		m, replacements, err := ucs2.DecodeReport(ud)
+		return []byte(string(m)), nil, replacements, err
+	case Alpha8Bit:
+		return ud, nil, nil, nil
+	default:
+		d := udh.decoder(options)
+		m, replacements, err := d.DecodeReport(ud)
+		return m, replacements, nil, err
+	}
+}
+
+func (udh UserDataHeader) decoder(options []UDDecodeOption) gsm7.Decoder {
+	var cfg udDecodeConfig
+	for _, option := range options {
+		cfg = option.applyDecodeOption(cfg)
+	}
+	locking := udh.nationalLanguage(IEINationalLanguageLockingShift, cfg.locking)
+	shift := udh.nationalLanguage(IEINationalLanguageSingleShift, cfg.shift)
+	return gsm7.NewDecoder(gsm7.WithCharset(locking), gsm7.WithExtCharset(shift))
 }
 
 // nationalLanguage returns the NLI of the last national language IE with the
@@ -775,12 +796,20 @@ func (udh UserDataHeader) continuationHeader() UserDataHeader {
 // ErrInvalidUTF8 is returned if the message is not valid UTF8, rather than
 // replacing the invalid octets with U+FFFD.
 func EncodeUserData(msg []byte, options ...UDEncodeOption) (UserData, UserDataHeader, Alphabet, error) {
+	data, h, a, _, err := EncodeUserDataReport(msg, nil, options...)
+	return data, h, a, err
+}
+
+// EncodeUserDataReport selects tables as EncodeUserData does. A non-nil
+// sub replaces the UTF-16 fallback with one pass through the default GSM7
+// tables, reporting substitutions by byte offset in msg.
+func EncodeUserDataReport(msg []byte, sub func(rune) rune, options ...UDEncodeOption) (UserData, UserDataHeader, Alphabet, []gsm7.Substitution, error) {
 	if !utf8.Valid(msg) {
-		return nil, nil, Alpha7Bit, ErrInvalidUTF8
+		return nil, nil, Alpha7Bit, nil, ErrInvalidUTF8
 	}
-	enc, err := gsm7.Encode([]byte(msg)) // default charset
+	enc, err := gsm7.Encode(msg) // default charset
 	if err == nil {
-		return enc, nil, Alpha7Bit, nil
+		return enc, nil, Alpha7Bit, nil, nil
 	}
 	cfg := udEncodeConfig{}
 	for _, option := range options {
@@ -793,7 +822,7 @@ func EncodeUserData(msg []byte, options ...UDEncodeOption) (UserData, UserDataHe
 			return enc, UserDataHeader{
 					InformationElement{ID: IEINationalLanguageLockingShift, Data: []byte{byte(nli)}},
 				},
-				Alpha7Bit, nil
+				Alpha7Bit, nil, nil
 		}
 	}
 	// try default with language shift tables
@@ -803,7 +832,7 @@ func EncodeUserData(msg []byte, options ...UDEncodeOption) (UserData, UserDataHe
 			return enc, UserDataHeader{
 					InformationElement{ID: IEINationalLanguageSingleShift, Data: []byte{byte(nli)}},
 				},
-				Alpha7Bit, nil
+				Alpha7Bit, nil, nil
 		}
 	}
 	// try combination of locking AND shift for same charset
@@ -818,11 +847,17 @@ func EncodeUserData(msg []byte, options ...UDEncodeOption) (UserData, UserDataHe
 						InformationElement{ID: IEINationalLanguageLockingShift, Data: []byte{byte(nli)}},
 						InformationElement{ID: IEINationalLanguageSingleShift, Data: []byte{byte(nli)}},
 					},
-					Alpha7Bit, nil
+					Alpha7Bit, nil, nil
 			}
 		}
 	}
-	// could also try other combos of locking AND shift, but unlikely to help??...
+	// A stateful substitute must run only once, after all lossless
+	// attempts have failed, and only with the default tables.
+	if sub != nil {
+		encoder := gsm7.NewEncoder(gsm7.WithSubstituteFunc(sub))
+		data, substitutions, err := encoder.EncodeReport(msg)
+		return data, nil, Alpha7Bit, substitutions, err
+	}
 
 	// fallback to UCS2, as UTF-16, so a character above U+FFFF is coded as
 	// a surrogate pair. As msg is valid UTF-8 its runes are all Unicode
@@ -830,9 +865,9 @@ func EncodeUserData(msg []byte, options ...UDEncodeOption) (UserData, UserDataHe
 	// error is returned rather than dropped.
 	enc, err = ucs2.EncodeUTF16([]rune(string(msg)))
 	if err != nil {
-		return nil, nil, Alpha7Bit, err
+		return nil, nil, Alpha7Bit, nil, err
 	}
-	return enc, nil, AlphaUCS2, nil
+	return enc, nil, AlphaUCS2, nil, nil
 }
 
 // ErrInvalidUTF8 indicates that a message, or an alphanumeric address, to be

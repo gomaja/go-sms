@@ -136,12 +136,16 @@ func TestCollectorDeliverOriginator(t *testing.T) {
 	}
 	pipes := c.Pipes()
 	require.Len(t, pipes, 1)
+	require.False(t, pipes[0].CreatedAt.IsZero())
 	assert.Equal(t, sms.Pipe{
-		SmsType:  tpdu.SmsDeliver,
-		Address:  tpdu.Address{Addr: "5678", TOA: 0x91},
-		Ref:      7,
-		Total:    2,
-		Segments: []*tpdu.TPDU{nil, deliverSegment("5678", 7, 2, 2, "d2")},
+		CreatedAt: pipes[0].CreatedAt,
+		ExpiresAt: pipes[0].CreatedAt.Add(sms.DefaultReassemblyTimeout),
+		Received:  1,
+		SmsType:   tpdu.SmsDeliver,
+		Address:   tpdu.Address{Addr: "5678", TOA: 0x91},
+		Ref:       7,
+		Total:     2,
+		Segments:  []*tpdu.TPDU{nil, deliverSegment("5678", 7, 2, 2, "d2")},
 	}, pipes[0])
 }
 

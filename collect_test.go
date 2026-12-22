@@ -635,6 +635,7 @@ func TestCollectorReassemblyTimeout(t *testing.T) {
 
 func TestCollectorPipes(t *testing.T) {
 	c := sms.NewCollector()
+	defer c.Close()
 	patterns := []struct {
 		name string
 		in   tpdu.TPDU
@@ -756,6 +757,13 @@ func TestCollectorPipes(t *testing.T) {
 		assert.Nil(t, err, p.name)
 		assert.Equal(t, p.m, m, p.name)
 		out := c.Pipes()
+		require.Len(t, out, len(p.out))
+		for i := range out {
+			require.False(t, out[i].CreatedAt.IsZero())
+			p.out[i].CreatedAt = out[i].CreatedAt
+			p.out[i].ExpiresAt = out[i].CreatedAt.Add(sms.DefaultReassemblyTimeout)
+			p.out[i].Received = 1
+		}
 		assert.Equal(t, p.out, out, p.name)
 	}
 }
