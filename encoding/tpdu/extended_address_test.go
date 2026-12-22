@@ -104,6 +104,10 @@ func TestExtendedAddress(t *testing.T) {
 	require.Equal(t, tpdu.NewDecodeError("addr", 2, tpdu.ErrUnderflow), err)
 	require.Equal(t, tpdu.Address{}, a)
 	a = before
+	_, err = a.UnmarshalBinary([]byte{19, 0xf1})
+	require.Equal(t, tpdu.NewDecodeError("addr", 0, tpdu.ErrOverlength), err)
+	require.Equal(t, tpdu.Address{}, a)
+	a = before
 	a.Addr = strings.Repeat("1", 19)
 	_, err = a.MarshalBinary()
 	require.ErrorIs(t, err, tpdu.ErrOverlength)

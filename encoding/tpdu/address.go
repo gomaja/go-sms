@@ -183,14 +183,18 @@ func (a *Address) unmarshalBinary(src []byte, r *decodeRecorder) (int, error) {
 	toa := src[1]
 	ton := TypeOfNumber((toa >> 4) & 0x07)
 	ri, limit := addressLayout(ton)
-	if len(src) < ri {
-		return 2, NewDecodeError("addr", 2, ErrUnderflow)
-	}
 	if l > limit {
 		err := NewDecodeError("addr", 0, ErrOverlength)
 		if r.reject(err) {
 			return 0, err
 		}
+	}
+	var extTOA byte
+	if ton == TonExtension {
+		if len(src) < 3 {
+			return 2, NewDecodeError("addr", 2, ErrUnderflow)
+		}
+		extTOA = src[2]
 	}
 	ol := (l + 1) / 2
 	if len(src) < ri+ol {
@@ -241,11 +245,7 @@ func (a *Address) unmarshalBinary(src []byte, r *decodeRecorder) (int, error) {
 		a.Addr = string(baddr[:l])
 	}
 	a.TOA = toa
-	if ton == TonExtension {
-		a.ExtendedTOA = src[2]
-	} else {
-		a.ExtendedTOA = 0
-	}
+	a.ExtendedTOA = extTOA
 	return ri, nil
 }
 
