@@ -39,6 +39,22 @@ func WithOA(addr Address) OAOption {
 	return OAOption{addr}
 }
 
+// RAOption sets the recipient address of an SMS-STATUS-REPORT.
+type RAOption struct {
+	addr Address
+}
+
+// WithRA specifies the TP-RA (3GPP TS 23.040 Section 9.2.2.3).
+func WithRA(addr Address) RAOption {
+	return RAOption{addr}
+}
+
+// ApplyTPDUOption sets the recipient address.
+func (o RAOption) ApplyTPDUOption(t *TPDU) error {
+	t.RA = o.addr
+	return nil
+}
+
 // UDHOption specifies the UDH for the TPDU.
 type UDHOption struct {
 	udh UserDataHeader
@@ -47,7 +63,7 @@ type UDHOption struct {
 // ApplyTPDUOption applies a copy of the UDH to the TPDU, and sets the TP-UDHI
 // to match, as SetUDH does.
 func (o UDHOption) ApplyTPDUOption(t *TPDU) error {
-	t.SetUDH(o.udh.clone())
+	t.SetUDH(o.udh.Clone())
 	return nil
 }
 
@@ -56,5 +72,5 @@ func (o UDHOption) ApplyTPDUOption(t *TPDU) error {
 // The UDH is copied, so the caller may go on to change it, and each TPDU the
 // option is applied to gets a copy of its own.
 func WithUDH(udh UserDataHeader) UDHOption {
-	return UDHOption{udh.clone()}
+	return UDHOption{udh.Clone()}
 }

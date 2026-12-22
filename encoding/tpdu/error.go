@@ -130,6 +130,15 @@ var (
 	// sufficient bytes to correctly decode the TPDU.
 	ErrUnderflow = errors.New("underflow")
 
+	// ErrPresegmentedHeader indicates a template already has a concatenation IE.
+	ErrPresegmentedHeader = errors.New("template contains a concatenation element")
+
+	// ErrSegmentSpecificHeader indicates an IE that cannot be repeated unchanged.
+	ErrSegmentSpecificHeader = errors.New("header requires segment-specific construction")
+
+	// ErrIgnoredHeader indicates a raw header that must be replaced with SetUDH.
+	ErrIgnoredHeader = errors.New("ignored header must be replaced before segmentation")
+
 	// ErrTooManySegments indicates a message is too long to be carried in
 	// the 255 segments of a concatenated message.
 	ErrTooManySegments = errors.New("more than 255 segments")

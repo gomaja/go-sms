@@ -106,3 +106,54 @@ func TestWithDirection(t *testing.T) {
 		assert.Nil(t, s)
 	}
 }
+
+func TestReportAndCommandConstructors(t *testing.T) {
+	for _, tc := range []struct {
+		typ     tpdu.SmsType
+		newTPDU func(...tpdu.Option) (*tpdu.TPDU, error)
+	}{
+		{tpdu.SmsSubmitReport, tpdu.NewSubmitReport},
+		{tpdu.SmsStatusReport, tpdu.NewStatusReport},
+		{tpdu.SmsCommand, tpdu.NewCommand},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			p, err := tc.newTPDU()
+			require.NoError(t, err)
+			require.Equal(t, tc.typ, p.SmsType())
+			require.Equal(t, tpdu.RPAck, p.RPMessage)
+			bad, err := tc.newTPDU(tpdu.Direction(-1))
+			require.ErrorIs(t, err, tpdu.ErrInvalid)
+			require.Nil(t, bad)
+		})
+	}
+
+	report, err := tpdu.NewSubmitReport(tpdu.RPError)
+	require.NoError(t, err)
+	require.Equal(t, tpdu.RPError, report.RPMessage)
+	report.FCS = 0xd0
+	wire, err := report.MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 0xd0, 0}, wire[:3])
+
+	addr := tpdu.NewAddress(tpdu.FromNumber("+1234"))
+	status, err := tpdu.NewStatusReport(tpdu.WithRA(addr))
+	require.NoError(t, err)
+	require.Equal(t, addr, status.RA)
+	wire, err = status.MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, []byte{2, 0, 4, 0x91, 0x21, 0x43}, wire[:6])
+
+	cmd, err := tpdu.NewCommand()
+	require.NoError(t, err)
+	require.Equal(t, tpdu.Address{}, cmd.DA)
+	wire, err = cmd.MarshalBinary()
+	require.NoError(t, err)
+	// 3GPP TS 23.040 Section 9.2.2.4 note 4. Both length and TOA are zero.
+	require.Equal(t, []byte{2, 0, 0, 0, 0, 0, 0, 0}, wire)
+	cmd, err = tpdu.NewCommand(tpdu.WithDA(addr))
+	require.NoError(t, err)
+	require.Equal(t, addr, cmd.DA)
+	wire, err = cmd.MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, []byte{2, 0, 0, 0, 0, 4, 0x91, 0x21, 0x43, 0}, wire)
+}

@@ -297,7 +297,7 @@ func cloneSegments(segments []*tpdu.TPDU) []*tpdu.TPDU {
 	out := make([]*tpdu.TPDU, len(segments))
 	for i, s := range segments {
 		if s != nil {
-			c := cloneTPDU(s)
+			c := s.Clone()
 			out[i] = &c
 		}
 	}
@@ -416,7 +416,7 @@ func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []
 	default:
 		return nil, nil, tpdu.ErrUnsupportedSmsType(st)
 	}
-	t := cloneTPDU(pdu)
+	t := pdu.Clone()
 	// ConcatInfo ignores an IE whose total is 0 or whose sequence number is 0
 	// or greater than the total, as 3GPP TS 23.040 Sections 9.2.3.24.1 and
 	// 9.2.3.24.8 require, so the TPDU is then on its own, and the sequence

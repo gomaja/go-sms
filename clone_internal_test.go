@@ -9,10 +9,11 @@ import (
 
 	"github.com/gomaja/go-sms/encoding/tpdu"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // checkNoSharedMemory fails if a and b, of the same type, share any memory,
-// and if they hold a reference cloneTPDU does not know how to copy, so that a
+// and if they hold a reference TPDU.Clone does not know how to copy, so that a
 // field added to tpdu.TPDU cannot go uncloned.
 func checkNoSharedMemory(t *testing.T, path string, a, b reflect.Value) {
 	t.Helper()
@@ -42,7 +43,7 @@ func checkNoSharedMemory(t *testing.T, path string, a, b reflect.Value) {
 		}
 	case reflect.Map, reflect.Pointer, reflect.Interface, reflect.Chan,
 		reflect.Func, reflect.UnsafePointer:
-		t.Errorf("%s: %s is not handled by cloneTPDU", path, a.Kind())
+		t.Errorf("%s: %s is not handled by TPDU.Clone", path, a.Kind())
 	}
 }
 
@@ -66,8 +67,31 @@ func TestCloneTPDU(t *testing.T) {
 		{},
 		{UDH: tpdu.UserDataHeader{}, UD: tpdu.UserData{}, PIExt: []byte{}},
 	} {
-		out := cloneTPDU(&in)
+		out := in.Clone()
 		assert.Equal(t, in, out)
 		checkNoSharedMemory(t, "TPDU", reflect.ValueOf(in), reflect.ValueOf(out))
+	}
+}
+
+func TestEncoderCloneIsolation(t *testing.T) {
+	template := tpdu.TPDU{
+		DCS:   tpdu.Dcs8BitData,
+		PIExt: []byte{1},
+		UDH:   tpdu.UserDataHeader{{ID: 0x80, Data: []byte{2}}},
+	}
+	enc := NewEncoder(WithTemplate(template), WithConcatRef(NewCounter(0)))
+	template.PIExt[0]++
+	template.UDH[0].Data[0]++
+	msg := make([]byte, 200)
+	parts, err := enc.Encode(msg)
+	require.NoError(t, err)
+	require.Len(t, parts, 2)
+	parts[0].PIExt[0]++
+	parts[0].UDH[0].Data[0]++
+	parts[0].UD[0]++
+	require.Zero(t, msg[0])
+	for _, p := range []tpdu.TPDU{parts[1], enc.pdu} {
+		require.Equal(t, []byte{1}, p.PIExt)
+		require.Equal(t, []byte{2}, p.UDH[0].Data)
 	}
 }

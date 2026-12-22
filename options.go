@@ -33,7 +33,7 @@ type tpduTemplate struct {
 }
 
 func (o tpduTemplate) ApplyEncoderOption(e *Encoder) {
-	e.pdu = cloneTPDU(&o.t)
+	e.pdu = o.t.Clone()
 }
 
 type templateOption struct {
