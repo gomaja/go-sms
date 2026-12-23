@@ -2,7 +2,11 @@
 
 package tpdu
 
-import "github.com/gomaja/go-sms/encoding/gsm7"
+import (
+	"bytes"
+
+	"github.com/gomaja/go-sms/encoding/gsm7"
+)
 
 // MarshalBinary marshals a SMS TPDU into the corresponding byte array.
 //
@@ -51,17 +55,28 @@ import "github.com/gomaja/go-sms/encoding/gsm7"
 //     0000 (Section 9.1.2.5: "bits 3,2,1,0 are reserved and shall be
 //     transmitted as 0000"), as Address.MarshalBinary describes.
 //
+// Only unchanged received RP-ACK and RP-ERROR reports retain unused bits
+// in the first octet. An unchanged opaque RP-ERROR is forwarded verbatim.
+//
 // MarshalBinary does not change the TPDU.
 func (t *TPDU) MarshalBinary() (dst []byte, err error) {
 	st := smsType(t.FirstOctet.MTI(), t.Direction)
-	w := t.withDerivedFlags(st)
+	w := *t
+	w.deriveFlags(st)
 	switch st {
 	case SmsDeliver:
 		dst, err = w.marshalDeliver()
-	case SmsDeliverReport:
-		dst, err = w.marshalDeliverReport()
-	case SmsSubmitReport:
-		dst, err = w.marshalSubmitReport()
+	case SmsDeliverReport, SmsSubmitReport:
+		if w.keepsUnexamined() {
+			return bytes.Clone(w.receivedReport), nil
+		}
+		dst, err = w.marshalReport(st)
+		// TS 23.040 Sections 9.2.2.1a and 9.2.2.2a require senders to
+		// clear these bits for both RP-ACK and RP-ERROR.
+		if err == nil && w.FirstOctet&foReportUnused != 0 &&
+			(w.RPMessage != RPAck || w.opaqueReport || !bytes.Equal(dst, w.receivedReport)) {
+			dst[0] &^= byte(foReportUnused)
+		}
 	case SmsSubmit:
 		dst, err = w.marshalSubmit()
 	case SmsStatusReport:
@@ -77,12 +92,10 @@ func (t *TPDU) MarshalBinary() (dst []byte, err error) {
 	return
 }
 
-// withDerivedFlags returns a copy of the TPDU with the TP-UDHI and TP-PI bits
-// derived from the fields they describe, as described for MarshalBinary.
+// deriveFlags sets TP-UDHI and TP-PI on MarshalBinary's private copy.
 //
 // The TP-VPF is derived by marshalSubmit, once the VP has been validated.
-func (t *TPDU) withDerivedFlags(st SmsType) *TPDU {
-	w := *t
+func (w *TPDU) deriveFlags(st SmsType) {
 	// 3GPP TS 23.040 Section 9.2.3.23: TP-UDHI "1 The beginning of the TP-UD
 	// field contains a Header in addition to the short message."
 	switch {
@@ -106,7 +119,6 @@ func (t *TPDU) withDerivedFlags(st SmsType) *TPDU {
 			w.PI |= PiUDL
 		}
 	}
-	return &w
 }
 
 func (t *TPDU) marshalCommand() ([]byte, error) {
@@ -118,7 +130,7 @@ func (t *TPDU) marshalCommand() ([]byte, error) {
 	// the TP-CD may start with a header, as 3GPP TS 23.040 Section 9.2.2.4
 	// says of the TP-UDHI: "Parameter indicating that the TP-CD field
 	// contains a Header".
-	cd, err := t.encodeUserData()
+	cd, err := t.encodeUserData(t.maxUDOctetsForAddress(len(da)))
 	if err != nil {
 		return nil, NewEncodeError("ud", err)
 	}
@@ -138,7 +150,7 @@ func (t *TPDU) marshalDeliver() ([]byte, error) {
 	if err != nil {
 		return nil, NewEncodeError("scts", err)
 	}
-	ud, err := t.encodeUserData()
+	ud, err := t.encodeUserData(MaxUDL)
 	if err != nil {
 		return nil, NewEncodeError("ud", err)
 	}
@@ -152,23 +164,31 @@ func (t *TPDU) marshalDeliver() ([]byte, error) {
 	return b, nil
 }
 
-func (t *TPDU) marshalDeliverReport() ([]byte, error) {
+// marshalReport encodes the fields of a DELIVER-REPORT or SUBMIT-REPORT
+// with the first octet as held, before checking for edits.
+func (t *TPDU) marshalReport(st SmsType) ([]byte, error) {
+	var scts []byte
+	var err error
+	if st == SmsSubmitReport {
+		scts, err = t.SCTS.MarshalBinary()
+		if err != nil {
+			return nil, NewEncodeError("scts", err)
+		}
+	}
 	fcs, err := t.rpFCS()
 	if err != nil {
 		return nil, err
 	}
-	if t.keepsUnexamined() {
-		return t.withUnexamined(fcs), nil
-	}
 	pi := t.piOctets()
-	opt, err := t.marshalOptionals(PI(pi[0]))
+	opt, err := t.marshalOptionals(PI(pi[0]), t.maxUDOctets())
 	if err != nil {
 		return nil, err
 	}
-	b := make([]byte, 0, 1+len(fcs)+len(pi)+len(opt))
+	b := make([]byte, 0, 1+len(fcs)+len(pi)+len(scts)+len(opt))
 	b = append(b, byte(t.FirstOctet))
 	b = append(b, fcs...)
 	b = append(b, pi...)
+	b = append(b, scts...)
 	b = append(b, opt...)
 	return b, nil
 }
@@ -197,8 +217,7 @@ func (t *TPDU) piOctets() []byte {
 // marshalOptionals returns the TP-PID, TP-DCS, TP-UDL and TP-UD fields of a
 // report, those that follow the TP-PI and its TP-SCTS, that are announced by
 // the pi.
-func (t *TPDU) marshalOptionals(pi PI) ([]byte, error) {
-	room := t.maxUDOctets()
+func (t *TPDU) marshalOptionals(pi PI, room int) ([]byte, error) {
 	if !pi.UDL() {
 		room++ // the TP-UDL is absent
 	}
@@ -213,7 +232,7 @@ func (t *TPDU) marshalOptionals(pi PI) ([]byte, error) {
 		b = append(b, byte(t.DCS))
 	}
 	if pi.UDL() {
-		ud, err := t.encodeUserData()
+		ud, err := t.encodeUserData(room)
 		if err != nil {
 			return nil, NewEncodeError("ud", err)
 		}
@@ -236,7 +255,7 @@ func (t *TPDU) marshalStatusReport() ([]byte, error) {
 		return nil, NewEncodeError("dt", err)
 	}
 	pi := t.piOctets()
-	opt, err := t.marshalOptionals(PI(pi[0]))
+	opt, err := t.marshalOptionals(PI(pi[0]), t.maxUDOctetsForAddress(len(ra)))
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +280,7 @@ func (t *TPDU) marshalSubmit() ([]byte, error) {
 	if err != nil {
 		return nil, NewEncodeError("da", err)
 	}
-	ud, err := t.encodeUserData()
+	ud, err := t.encodeUserData(MaxUDL)
 	if err != nil {
 		return nil, NewEncodeError("ud", err)
 	}
@@ -280,32 +299,6 @@ func (t *TPDU) marshalSubmit() ([]byte, error) {
 	b = append(b, t.PID, byte(t.DCS))
 	b = append(b, vp...)
 	b = append(b, ud...)
-	return b, nil
-}
-
-func (t *TPDU) marshalSubmitReport() ([]byte, error) {
-	scts, err := t.SCTS.MarshalBinary()
-	if err != nil {
-		return nil, NewEncodeError("scts", err)
-	}
-	fcs, err := t.rpFCS()
-	if err != nil {
-		return nil, err
-	}
-	if t.keepsUnexamined() {
-		return t.withUnexamined(fcs), nil
-	}
-	pi := t.piOctets()
-	opt, err := t.marshalOptionals(PI(pi[0]))
-	if err != nil {
-		return nil, err
-	}
-	b := make([]byte, 0, 1+len(fcs)+len(pi)+len(scts)+len(opt))
-	b = append(b, byte(t.FirstOctet))
-	b = append(b, fcs...)
-	b = append(b, pi...)
-	b = append(b, scts...)
-	b = append(b, opt...)
 	return b, nil
 }
 
@@ -329,25 +322,15 @@ func (t *TPDU) rpFCS() ([]byte, error) {
 	}
 }
 
-// keepsUnexamined reports whether the TPDU marshals the octets that followed
-// the TP-FCS of the report it was unmarshalled from, rather than its fields,
-// which it does while it is still a report whose fields are not examined,
-// and those fields are left empty.
+// keepsUnexamined reports whether both decoded octets of an opaque RP-ERROR
+// are unchanged and no replacement fields have been supplied.
 //
 // It is called on the TPDU with its flags derived, as described for
 // MarshalBinary, whose PI is not 0 if the PID, DCS, UDH or UD is set.
 func (t *TPDU) keepsUnexamined() bool {
-	return t.unexamined != nil && t.unusedReportBits() &&
+	return t.opaqueReport && t.RPMessage == RPError &&
+		byte(t.FirstOctet) == t.receivedReport[0] && t.FCS == t.receivedReport[1] &&
 		t.PI == 0 && len(t.PIExt) == 0 && t.SCTS == (Timestamp{})
-}
-
-// withUnexamined returns the octets of a report whose fields are not
-// examined: its first octet, its TP-FCS and the octets that followed it.
-func (t *TPDU) withUnexamined(fcs []byte) []byte {
-	b := make([]byte, 0, 1+len(fcs)+len(t.unexamined))
-	b = append(b, byte(t.FirstOctet))
-	b = append(b, fcs...)
-	return append(b, t.unexamined...)
 }
 
 // marshalUDH returns the octets of the UDH, including its UDHL, which are
@@ -365,7 +348,7 @@ func (t *TPDU) marshalUDH() ([]byte, error) {
 // If the UD is coded as GSM 7 bit then it is assumed to be unpacked septets,
 // which are packed after the UDH and its fill bits. Otherwise, including for
 // compressed data, the UD is encoded as is.
-func (t *TPDU) encodeUserData() (b []byte, err error) {
+func (t *TPDU) encodeUserData(room int) (b []byte, err error) {
 	udh, err := t.marshalUDH()
 	if err != nil {
 		return nil, NewEncodeError("udh", err)
@@ -403,7 +386,7 @@ func (t *TPDU) encodeUserData() (b []byte, err error) {
 		// udl is in octets
 		udl = udl + len(udh)
 	}
-	if len(udh)+len(ud) > t.maxUDOctets() {
+	if len(udh)+len(ud) > room {
 		return nil, ErrOverlength
 	}
 	b = make([]byte, 0, 1+len(udh)+len(ud))

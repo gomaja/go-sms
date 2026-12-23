@@ -192,6 +192,27 @@ func TestDecoderNotStrict(t *testing.T) {
 	testDecoder(t, d, p)
 }
 
+func TestEncodablePrefix(t *testing.T) {
+	for locking := -1; locking <= charset.End; locking++ {
+		for shift := -1; shift <= charset.End; shift++ {
+			for _, text := range []string{"", "hello^", "ĞÁ", "ಂA", "ت؎", "😁", "éΔ😁", "\xff", "a\xc3"} {
+				src := []byte(text)
+				_, err := gsm7.Encode(src, gsm7.WithCharset(locking), gsm7.WithExtCharset(shift))
+				want := len(src)
+				switch failure := err.(type) {
+				case gsm7.ErrInvalidUTF8:
+					want = failure.Offset
+				case gsm7.ErrUnencodable:
+					want = failure.Offset
+				default:
+					require.NoError(t, err)
+				}
+				require.Equal(t, want, gsm7.EncodablePrefix(src, locking, shift), "%d/%d %q", locking, shift, src)
+			}
+		}
+	}
+}
+
 func TestEncode(t *testing.T) {
 	e := gsm7.NewEncoder()
 	p := []encoderPattern{

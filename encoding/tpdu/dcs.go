@@ -74,6 +74,20 @@ func (d DCS) String() string {
 	return str
 }
 
+// forSender clears the reserved bit of the message waiting and data
+// coding/message class groups (3GPP TS 23.038 Section 4). Leave the
+// received DCS intact when forwarding a TPDU.
+func (d DCS) forSender() DCS {
+	switch {
+	case d >= 0xf0:
+		return d &^ 0x08
+	case d >= 0xc0:
+		return d &^ 0x04
+	default:
+		return d
+	}
+}
+
 // WithAlphabet sets the Alphabet bits of the DCS, given the state of the other
 // bits.
 //
@@ -86,10 +100,8 @@ func (d DCS) WithAlphabet(a Alphabet) (DCS, error) {
 	switch {
 	case d&0x80 == 0x00: // 0xxx
 		return d&^0x0c | (DCS(a) << 2), nil
-	case d&0xe0 == 0xc0 && a == Alpha7Bit: // 110x is 7Bit
-		return d, nil
-	case d&0xf0 == 0xe0 && a == AlphaUCS2: // 1110 is UCS2
-		return d, nil
+	case d&0xe0 == 0xc0 && a == Alpha7Bit, d&0xf0 == 0xe0 && a == AlphaUCS2:
+		return d.forSender(), nil
 	case d&0xf0 == 0xf0 && a <= Alpha8Bit: // 1111, with reserved bit 3 cleared
 		return d&^0x0c | (DCS(a) << 2), nil
 	default: // 110x or 1110 with another alphabet, and 10xx reserved coding groups
@@ -171,7 +183,7 @@ func (d DCS) WithClass(c MessageClass) (DCS, error) {
 		if c == MClassUnknown {
 			return d, ErrInvalid
 		}
-		return d&^0x03 | DCS(c), nil
+		return d.forSender()&^0x03 | DCS(c), nil
 	case d&0xe0 == 0xc0, d&0xf0 == 0xe0: // 110x and 1110 never carry a class
 		if c == MClassUnknown {
 			return d, nil

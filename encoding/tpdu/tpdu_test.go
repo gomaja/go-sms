@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2661,6 +2662,41 @@ func TestReportRPAckDecode(t *testing.T) {
 	}
 }
 
+// TS 23.040 Sections 9.2.2.1a (ii) and 9.2.2.2a (ii). Only an unchanged
+// received RP-ACK report keeps the unused bits of its first octet.
+func TestReportRPAckUnusedBits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dir  tpdu.Direction
+		in   string
+		edit func(*tpdu.TPDU)
+		want string
+	}{
+		{"deliver PID", tpdu.MO, "bc 01 7f",
+			func(p *tpdu.TPDU) { p.PID = 1 }, "00 01 01"},
+		{"submit UD", tpdu.MT, "fd 06 51507132200523 04 04 02 70 00 ff",
+			func(p *tpdu.TPDU) { p.UD[0] = 0xfe }, "41 06 51507132200523 04 04 02 70 00 fe"},
+		{"submit timestamp", tpdu.MT, "05 00 51507132200523",
+			func(p *tpdu.TPDU) { p.SCTS = tpdu.Timestamp{} }, "01 00 00000000000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := unhex(t, tc.in)
+			p := tpdu.TPDU{Direction: tc.dir}
+			require.NoError(t, unmarshalTPDU(t, &p, in))
+			out, err := p.MarshalBinary()
+			require.NoError(t, err)
+			require.Equal(t, in, out)
+
+			edited := p.Clone()
+			tc.edit(&edited)
+			out, err = edited.MarshalBinary()
+			require.NoError(t, err)
+			assert.Equal(t, unhex(t, tc.want), out)
+			assert.Equal(t, p.FirstOctet, edited.FirstOctet)
+		})
+	}
+}
+
 // TestReportRPErrorDecode checks reports carried by an RP-ERROR, which have a
 // TP-FCS, round trip.
 //
@@ -2741,9 +2777,16 @@ func TestReportRPErrorUnusedBits(t *testing.T) {
 			b, err := d.MarshalBinary()
 			require.NoError(t, err)
 			assert.Equal(t, in, b)
+			// A caller can reuse the output without changing the saved FCS.
+			b[1] ^= 0x02
+			b, err = d.MarshalBinary()
+			require.NoError(t, err)
+			assert.Equal(t, in, b)
 			// the octets are those of the TPDU, not of the fields, so once
 			// any field is set the TPDU marshals as one built with it.
 			for i, set := range []func(*tpdu.TPDU){
+				func(d *tpdu.TPDU) { d.FCS ^= 0x02 },
+				func(d *tpdu.TPDU) { d.FirstOctet ^= tpdu.FoUDHI },
 				func(d *tpdu.TPDU) { d.PI = tpdu.PiPID },
 				func(d *tpdu.TPDU) { d.PIExt = []byte{0x00} },
 				func(d *tpdu.TPDU) { d.SCTS = tpdu.Timestamp{Time: time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)} },
@@ -2754,6 +2797,7 @@ func TestReportRPErrorUnusedBits(t *testing.T) {
 			} {
 				c := d
 				set(&c)
+				fo := c.FirstOctet
 				built := tpdu.TPDU{Direction: p.dirn, RPMessage: tpdu.RPError, FirstOctet: d.FirstOctet, FCS: d.FCS}
 				set(&built)
 				want, err := built.MarshalBinary()
@@ -2761,6 +2805,15 @@ func TestReportRPErrorUnusedBits(t *testing.T) {
 				b, err = c.MarshalBinary()
 				require.NoError(t, err, i)
 				assert.Equal(t, want, b, i)
+				got := tpdu.TPDU{Direction: p.dirn, RPMessage: tpdu.RPError}
+				require.NoError(t, got.UnmarshalBinary(b), i)
+				assert.Zero(t, got.FirstOctet&0xbc, i)
+				assert.Equal(t, c.FCS, got.FailureCause(), i)
+				assert.Equal(t, c.PID, got.PID, i)
+				assert.Equal(t, c.DCS, got.DCS, i)
+				assert.Equal(t, c.UDH, got.UDH, i)
+				assert.Equal(t, c.UD, got.UD, i)
+				assert.Equal(t, fo, c.FirstOctet, i)
 			}
 			r := tpdu.TPDU{Direction: p.dirn, RPMessage: tpdu.RPError}
 			// as are the fields when the unused bits are cleared
@@ -4248,6 +4301,9 @@ func unmarshalSeeds() []string {
 		"00 86 00 04 9f" + strings.Repeat("aa", 159),
 		"01 86 00 21 10 10 12 00 00 00 04 98" + strings.Repeat("aa", 152),
 		"00 14 01 41 de ad",
+		"00 83 01 7f f6 de ad", // reserved PI extension, no UDL
+		// A shorter canonical RA, reserved PI, undercounted UDH and trailing data.
+		"42 42 03 d1 41 00 51507132200523 51408132200542 ab 0d 7f 06 05 00 03 01 02 01 de ad",
 		srHead + " 84 00 01 41",
 		srHead + " 0c 01 41 aa bb",
 		// 7 bit spare and fill bits, header only, compressed, reserved
@@ -4258,6 +4314,11 @@ func unmarshalSeeds() []string {
 		dlvHeadUDHI + " 20 " + scts + " 09 050003010201 81ff01",
 		dlvHead + " 80 " + scts + " 08 c8303a8c0ea3c3",
 		"07 04 91 3619 00 00 51507132200523 01 41",
+		// RP-ACK with unused bits and non-zero septet padding or discarded data
+		"bc 04 01 c1",
+		"05 08 51507132200523 de ad",
+		// Inspect retains rejected odd-length UCS2 without an encodable RP-ACK.
+		"04 06 08 01 00",
 		// reports for RP-ERROR with unused bits set
 		"04 d0 07",
 		"04 d0" + strings.Repeat("aa", 230),
@@ -4354,104 +4415,95 @@ func piReserved(d tpdu.TPDU) bool {
 //     in out.
 func checkRemarshal(t *testing.T, d tpdu.TPDU, src, out []byte, label string) {
 	t.Helper()
-	if piReserved(d) {
-		return
-	}
-	addrLen := func(i int) int {
-		n := 2 + (int(src[i])+1)/2
-		if src[i+1]&0x70 == 0x70 {
+	want := bytes.Clone(src)
+	// Replace just the address. Compute all subsequent offsets on the
+	// adjusted copy, since the canonical address can be shorter.
+	addressEnd := func(pos int, addr tpdu.Address) int {
+		n := 2 + (int(src[pos])+1)/2
+		if src[pos+1]&0x70 == 0x70 {
 			n++
 		}
-		return n
+		b, err := addr.MarshalBinary()
+		require.NoError(t, err, label)
+		if addr.TypeOfNumber() == tpdu.TonAlphanumeric {
+			require.Zero(t, b[1]&0x0f, label)
+		}
+		want = slices.Replace(want, pos, pos+n, b...)
+		return pos + len(b)
 	}
-	opts := func() int {
-		n := 1 + len(d.PIExt)
+	// The defined fields end after PID and DCS if UDL is absent.
+	reportUDL := func(pos int) int {
+		pos += 1 + len(d.PIExt)
 		if d.PI.PID() {
-			n++
+			pos++
 		}
 		if d.PI.DCS() {
-			n++
+			pos++
 		}
-		return n
+		if d.PI.UDL() {
+			return pos
+		}
+		if piReserved(d) {
+			want = want[:pos]
+		}
+		return -1
 	}
 	fcs := 0
 	if d.RPMessage == tpdu.RPError {
 		fcs = 1
 	}
-	udl := -1 // index of the TP-UDL
-	var addrs []int
-	var addr []tpdu.Address
+	udl := -1
 	switch d.SmsType() {
 	case tpdu.SmsDeliver:
-		addrs, addr = []int{1}, []tpdu.Address{d.OA}
-		udl = 1 + addrLen(1) + 2 + 7
+		udl = addressEnd(1, d.OA) + 2 + 7
 	case tpdu.SmsSubmit:
-		addrs, addr = []int{2}, []tpdu.Address{d.DA}
 		vp := map[tpdu.ValidityPeriodFormat]int{
 			tpdu.VpfNotPresent: 0, tpdu.VpfRelative: 1, tpdu.VpfEnhanced: 7, tpdu.VpfAbsolute: 7,
 		}[d.FirstOctet.VPF()]
-		udl = 2 + addrLen(2) + 2 + vp
+		udl = addressEnd(2, d.DA) + 2 + vp
 	case tpdu.SmsCommand:
-		addrs, addr = []int{5}, []tpdu.Address{d.DA}
-		udl = 5 + addrLen(5)
+		udl = addressEnd(5, d.DA)
 	case tpdu.SmsDeliverReport:
-		if d.PI.UDL() {
-			udl = 1 + fcs + opts()
-		}
+		udl = reportUDL(1 + fcs)
 	case tpdu.SmsSubmitReport:
-		if d.PI.UDL() {
-			udl = 1 + fcs + opts() + 7
-		}
+		udl = reportUDL(1 + fcs + 7) // include TP-SCTS
 	case tpdu.SmsStatusReport:
-		addrs, addr = []int{2}, []tpdu.Address{d.RA}
-		st := 2 + addrLen(2) + 7 + 7
-		if d.PI.UDL() {
-			udl = st + 1 + opts()
-		}
-	}
-	mask := make([]byte, len(src))
-	for i, pos := range addrs {
-		b, err := addr[i].MarshalBinary()
-		require.NoError(t, err, label)
-		received := append([]byte(nil), src[pos:pos+addrLen(pos)]...)
-		if addr[i].TypeOfNumber() == tpdu.TonAlphanumeric {
-			mask[pos+1] = 0x0f // TS 23.040 9.1.2.5: transmitted as 0000
-			received[1] &^= 0x0f
-		}
-		if !bytes.Equal(b, received) {
-			return // an address in a form it does not marshal to
-		}
+		udl = reportUDL(addressEnd(2, d.RA) + 7 + 7 + 1)
 	}
 	if udl >= 0 {
-		require.Less(t, udl, len(src), label)
-		n := int(src[udl])
-		udhl := -1 // the UDHL of the received UDH
-		if d.UDH != nil {
-			udhl = int(src[udl+1])
+		require.Less(t, udl, len(want), label)
+		n := int(want[udl])
+		octs := n
+		septets := d.Alphabet() == tpdu.Alpha7Bit && !d.DCS.Compressed()
+		if septets {
+			octs = (n*7 + 7) / 8
 		}
-		if d.SmsType() != tpdu.SmsCommand && !d.DCS.Compressed() && d.DCS.Alphabet() == tpdu.Alpha7Bit {
-			octs := (n*7 + 7) / 8
-			if udhl >= 0 {
-				h := udhl + 1
+		if piReserved(d) {
+			want = want[:udl+1+octs]
+		}
+		if septets {
+			if d.UDH != nil {
+				h := int(want[udl+1]) + 1
 				fill := (7 - h%7) % 7
-				if (h*8+fill)/7 > n {
-					return // an undercounted UDH
-				}
-				if fill > 0 && h < octs {
-					mask[udl+1+h] |= byte(1<<fill) - 1
+				if count := (h*8 + fill) / 7; count > n {
+					// Only the UDL and the missing zero padding change.
+					require.Equal(t, h, octs, label)
+					n = count
+					want[udl] = byte(n)
+					if fill > 0 {
+						want = append(want, 0)
+						octs++
+					}
+				} else if fill > 0 {
+					want[udl+1+h] &^= byte(1<<fill) - 1
 				}
 			}
 			if spare := octs*8 - n*7; spare > 0 {
-				mask[udl+octs] |= ^byte(0) << (8 - spare)
+				want[udl+octs] &= 0xff >> spare
 			}
 		}
 	}
-	require.Equal(t, len(src), len(out), label)
-	for i := range src {
-		require.Zero(t, (src[i]^out[i])&^mask[i], "%s: octet %d % x", label, i, out)
-		// "Any unused bits shall be set to zero by the sending entity"
-		require.Zero(t, out[i]&mask[i], "%s: unused bits of octet %d % x", label, i, out)
-	}
+	require.Equal(t, want, out, label)
 }
 
 // segmentTemplate returns a template of the type, coding and UDH size chosen

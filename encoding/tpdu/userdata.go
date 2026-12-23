@@ -71,11 +71,16 @@ func (udh UserDataHeader) Clone() UserDataHeader {
 	if udh == nil {
 		return nil
 	}
-	c := make(UserDataHeader, len(udh))
-	for i, ie := range udh {
-		c[i] = InformationElement{ID: ie.ID, Data: slices.Clone(ie.Data)}
+	return udh.appendTo(make(UserDataHeader, 0, len(udh)))
+}
+
+// appendTo appends independent copies of the information elements to dst.
+func (udh UserDataHeader) appendTo(dst UserDataHeader) UserDataHeader {
+	for _, ie := range udh {
+		ie.Data = slices.Clone(ie.Data)
+		dst = append(dst, ie)
 	}
-	return c
+	return dst
 }
 
 // UDHL returns the encoded length of the UDH, not including the UDHL itself.
@@ -524,6 +529,8 @@ func (o AllCharsetsOption) applyDecodeOption(d udDecodeConfig) udDecodeConfig {
 }
 
 func (o AllCharsetsOption) applyEncodeOption(e udEncodeConfig) udEncodeConfig {
+	e.locking = slices.Grow(e.locking, charset.Size)
+	e.shift = slices.Grow(e.shift, charset.Size)
 	for nli := charset.Start; nli < charset.End; nli++ {
 		e.locking = append(e.locking, nli)
 		e.shift = append(e.shift, nli)
@@ -773,13 +780,9 @@ func (udh UserDataHeader) continuationHeader() UserDataHeader {
 // and so may need to be segmented into several concatenated messages. Encode
 // attempts to pick the most compact alphabet for the given message. It assumes
 // GSM7 is the most compact, and, if the default character set is insufficient,
-// tries the national language tables the options make available, in three
-// passes: each locking shift table, with the default extension table, then
-// each single shift table, with the default alphabet, then each table enabled
-// both as a locking shift and as a single shift table, as both. Each pass
-// takes the tables in the order the options added them, the third in that of
-// the locking shift tables, and the first that codes the whole message is
-// used.
+// tries enabled locking tables, then single shift tables, then pairs of
+// the same language, then mixed pairs. Each pass follows option order,
+// with locking tables first for pairs. The first lossless choice wins.
 //
 // This is not optimal as it performs language selection on the whole message,
 // rather than determining the best for each segment in turn. (which is totally
@@ -807,49 +810,24 @@ func EncodeUserDataReport(msg []byte, sub func(rune) rune, options ...UDEncodeOp
 	if !utf8.Valid(msg) {
 		return nil, nil, Alpha7Bit, nil, ErrInvalidUTF8
 	}
-	enc, err := gsm7.Encode(msg) // default charset
-	if err == nil {
-		return enc, nil, Alpha7Bit, nil, nil
-	}
-	cfg := udEncodeConfig{}
-	for _, option := range options {
-		cfg = option.applyEncodeOption(cfg)
-	}
-	// try locking tables with default shift
-	for _, nli := range cfg.locking {
-		enc, err = gsm7.Encode(msg, gsm7.WithCharset(nli))
-		if err == nil {
-			return enc, UserDataHeader{
-					InformationElement{ID: IEINationalLanguageLockingShift, Data: []byte{byte(nli)}},
-				},
-				Alpha7Bit, nil, nil
+	if len(options) == 0 {
+		// With no other tables to try, encode the common case in one pass.
+		if enc, err := gsm7.Encode(msg); err == nil {
+			return enc, nil, Alpha7Bit, nil, nil
 		}
-	}
-	// try default with language shift tables
-	for _, nli := range cfg.shift {
-		enc, err = gsm7.Encode(msg, gsm7.WithExtCharset(nli))
-		if err == nil {
-			return enc, UserDataHeader{
-					InformationElement{ID: IEINationalLanguageSingleShift, Data: []byte{byte(nli)}},
-				},
-				Alpha7Bit, nil, nil
+	} else if locking, shift, ok := selectTables(msg, options); ok {
+		enc, err := gsm7.Encode(msg, gsm7.WithCharset(locking), gsm7.WithExtCharset(shift))
+		if err != nil {
+			return nil, nil, Alpha7Bit, nil, err
 		}
-	}
-	// try combination of locking AND shift for same charset
-	for _, nli := range cfg.locking {
-		for _, snli := range cfg.shift {
-			if nli != snli {
-				continue
-			}
-			enc, err = gsm7.Encode(msg, gsm7.WithCharset(nli), gsm7.WithExtCharset(nli))
-			if err == nil {
-				return enc, UserDataHeader{
-						InformationElement{ID: IEINationalLanguageLockingShift, Data: []byte{byte(nli)}},
-						InformationElement{ID: IEINationalLanguageSingleShift, Data: []byte{byte(nli)}},
-					},
-					Alpha7Bit, nil, nil
-			}
+		var h UserDataHeader
+		if locking != charset.Default {
+			h = append(h, InformationElement{ID: IEINationalLanguageLockingShift, Data: []byte{byte(locking)}})
 		}
+		if shift != charset.Default {
+			h = append(h, InformationElement{ID: IEINationalLanguageSingleShift, Data: []byte{byte(shift)}})
+		}
+		return enc, h, Alpha7Bit, nil, nil
 	}
 	// A stateful substitute must run only once, after all lossless
 	// attempts have failed, and only with the default tables.
@@ -863,11 +841,59 @@ func EncodeUserDataReport(msg []byte, sub func(rune) rune, options ...UDEncodeOp
 	// a surrogate pair. As msg is valid UTF-8 its runes are all Unicode
 	// scalar values, which EncodeUTF16 always codes, but should it fail its
 	// error is returned rather than dropped.
-	enc, err = ucs2.EncodeUTF16([]rune(string(msg)))
+	enc, err := ucs2.EncodeUTF16([]rune(string(msg)))
 	if err != nil {
 		return nil, nil, Alpha7Bit, nil, err
 	}
 	return enc, nil, AlphaUCS2, nil, nil
+}
+
+// selectTables tests representability without encoding discarded candidates.
+func selectTables(msg []byte, options []UDEncodeOption) (int, int, bool) {
+	offset := gsm7.EncodablePrefix(msg, charset.Default, charset.Default)
+	if offset == len(msg) {
+		return charset.Default, charset.Default, true
+	}
+	var cfg udEncodeConfig
+	for _, option := range options {
+		cfg = option.applyEncodeOption(cfg)
+	}
+	// If no enabled table has the first missing character, no combination
+	// can encode the message. Avoid rescanning a potentially long prefix.
+	_, size := utf8.DecodeRune(msg[offset:])
+	missing := msg[offset : offset+size]
+	if !slices.ContainsFunc(cfg.locking, func(n int) bool { return gsm7.EncodablePrefix(missing, n, charset.Default) == size }) &&
+		!slices.ContainsFunc(cfg.shift, func(n int) bool { return gsm7.EncodablePrefix(missing, charset.Default, n) == size }) {
+		return 0, 0, false
+	}
+	fits := func(locking, shift int) bool {
+		return gsm7.EncodablePrefix(msg, locking, shift) == len(msg)
+	}
+	for _, n := range cfg.locking {
+		if fits(n, charset.Default) {
+			return n, charset.Default, true
+		}
+	}
+	for _, n := range cfg.shift {
+		if fits(charset.Default, n) {
+			return charset.Default, n, true
+		}
+	}
+	// TS 23.038 Sections 6.2.1.2.2 and 6.2.1.2.3 allow independent
+	// languages. Preserve the preference for matching pairs first.
+	for _, locking := range cfg.locking {
+		if slices.Contains(cfg.shift, locking) && fits(locking, locking) {
+			return locking, locking, true
+		}
+	}
+	for _, locking := range cfg.locking {
+		for _, shift := range cfg.shift {
+			if locking != shift && fits(locking, shift) {
+				return locking, shift, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 // ErrInvalidUTF8 indicates that a message, or an alphanumeric address, to be

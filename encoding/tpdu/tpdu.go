@@ -193,13 +193,12 @@ type TPDU struct {
 	// empty, and dropped by SetUDH.
 	ignoredUDH []byte
 
-	// unexamined holds the octets that follow the TP-FCS of an
-	// SMS-DELIVER-REPORT or SMS-SUBMIT-REPORT for RP-ERROR that was
-	// unmarshalled with an unused bit set in its first octet, whose fields
-	// a receiver "shall not examine" (3GPP TS 23.040 Sections 9.2.2.1a and
-	// 9.2.2.2a). They are marshalled in place of the fields while those are
-	// left empty, as described for keepsUnexamined.
-	unexamined []byte
+	// receivedReport is kept only for reports with unused first-octet bits
+	// (3GPP TS 23.040 Sections 9.2.2.1a and 9.2.2.2a). For RP-ERROR it is
+	// the entire opaque report, including TP-FCS. For RP-ACK it is the
+	// encoding of the decoded fields, used to detect edits.
+	receivedReport []byte
+	opaqueReport   bool
 
 	// zeroPI is set for an SMS-STATUS-REPORT that was unmarshalled with a
 	// TP-PI of 0, which is then marshalled although it is optional, so the
@@ -263,7 +262,7 @@ func (t TPDU) Clone() TPDU {
 	t.UD = slices.Clone(t.UD)
 	t.UDH = t.UDH.Clone()
 	t.ignoredUDH = slices.Clone(t.ignoredUDH)
-	t.unexamined = slices.Clone(t.unexamined)
+	t.receivedReport = slices.Clone(t.receivedReport)
 	return t
 }
 
@@ -500,6 +499,19 @@ func userDataCapacity(alpha Alphabet, room, udho int) int {
 // A negative result means the fields before the TP-UD exceed the budget.
 // A report without a TP-UDL needs one fewer octet, so it still fits at -1.
 func (t *TPDU) maxUDOctets() int {
+	var n int
+	switch t.SmsType() {
+	case SmsStatusReport:
+		n = addressOctets(&t.RA)
+	case SmsCommand:
+		n = addressOctets(&t.DA)
+	}
+	return t.maxUDOctetsForAddress(n)
+}
+
+// MarshalBinary already has the encoded TP-RA or TP-DA, including its length
+// and type octets. Other message types have a fixed TP-UD budget for addresses.
+func (t *TPDU) maxUDOctetsForAddress(n int) int {
 	var limit, prefix int
 	switch t.SmsType() {
 	case SmsSubmit, SmsDeliver:
@@ -518,9 +530,9 @@ func (t *TPDU) maxUDOctets() int {
 	case SmsStatusReport:
 		limit = 143
 		// First octet, TP-MR, TP-RA, TP-SCTS, TP-DT, TP-ST, TP-PI, TP-UDL.
-		prefix = 19 + addressOctets(&t.RA) + len(t.PIExt)
+		prefix = 19 + n + len(t.PIExt)
 	case SmsCommand:
-		return maxDefinedTPDULen - 6 - addressOctets(&t.DA)
+		return maxDefinedTPDULen - 6 - n
 	default:
 		return 0
 	}

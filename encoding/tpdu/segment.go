@@ -48,7 +48,8 @@ type SegmentationOption func(*segmentationConfig)
 // comes first. Otherwise it follows the template IEs.
 //
 // A template with a concatenation IE returns ErrPresegmentedHeader. A
-// Command or Response Packet IE with nonempty data returns ErrInvalid.
+// Command or Response Packet IE requires empty IE data and uncompressed
+// 8-bit coding, otherwise Segment returns ErrInvalid.
 // Multipart messages reject ignored raw headers (ErrIgnoredHeader, replace
 // with SetUDH) and EMS or E-Mail Header IEs (ErrSegmentSpecificHeader).
 // These errors are wrapped in an EncodeError for udh.
@@ -88,7 +89,8 @@ type SegmentationOption func(*segmentationConfig)
 // message needs more than the 255 segments that a concatenation IE can count.
 // No counter is drawn from on error.
 //
-// The template, including the backing array of its UDH, is not changed.
+// Each segment owns a copy of the template fields, including every IE's
+// data. Reserved bits in the MWI and class coding groups are cleared.
 // The UDs share the array of the message, with their capacity limited to their
 // length, so appending to one changes neither another nor the message.
 func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error) {
@@ -103,12 +105,16 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 	default:
 		return nil, ErrUnsupportedSmsType(st)
 	}
+	if st != SmsCommand {
+		t.DCS = t.DCS.forSender()
+	}
 	bs := t.UDBlockSize()
 	splittable := st == SmsSubmit || st == SmsDeliver
 	multipart := splittable && len(msg) > bs
 	if err := t.checkSegmentHeader(multipart); err != nil {
 		return nil, NewEncodeError("udh", err)
 	}
+	t.UD = nil
 	coding := t.udCoding()
 	if !multipart {
 		if err := checkMessage(msg, coding); err != nil {
@@ -117,7 +123,7 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 		if len(msg) > bs {
 			return nil, NewEncodeError(st.String(), NewEncodeError("ud", ErrOverlength))
 		}
-		t.UD = nil
+		t = t.Clone()
 		if len(msg) > 0 {
 			t.UD = slices.Clip(msg)
 		}
@@ -149,9 +155,11 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 	if cfg.cr != nil {
 		concatRef = cfg.cr.Count()
 	}
+	firstHeader := t.UDH
+	t.UDH = nil // copy the inherited IEs directly into each new header
 	pdus := make([]TPDU, count)
 	for i := range chunks {
-		p := t
+		p := t.Clone()
 		switch {
 		case !allocatesMR(st):
 		case cfg.mr != nil:
@@ -159,7 +167,7 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 		default:
 			p.MR = t.MR + byte(i)
 		}
-		header := t.UDH
+		header := firstHeader
 		if i > 0 {
 			header = rest
 		}
@@ -168,9 +176,9 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 		if hasToolkit {
 			// 3GPP TS 31.115 Sections 4.3 and 4.5 show this order.
 			udh = append(udh, concat)
-			udh = append(udh, header...)
+			udh = header.appendTo(udh)
 		} else {
-			udh = append(udh, header...)
+			udh = header.appendTo(udh)
 			udh = append(udh, concat)
 		}
 		p.SetUDH(udh)
@@ -194,7 +202,10 @@ func (t *TPDU) checkSegmentHeader(multipart bool) error {
 		case IEICommandPacket, IEIResponsePacket:
 			// CPI and RPI have IEDL zero (3GPP TS 23.040 Section 9.2.3.24.7
 			// and TS 31.115 Sections 4.1 to 4.5).
-			if len(ie.Data) != 0 {
+			// Secured SMS-PP uses binary data (TS 31.115 Section 4.1).
+			// SMS-COMMAND carries octets without TP-DCS (TS 23.040 Section 9.2.2.4).
+			binary := t.SmsType() == SmsCommand || (t.DCS.Alphabet() == Alpha8Bit && !t.DCS.Compressed())
+			if len(ie.Data) != 0 || !binary {
 				invalidPacket = true
 			}
 		}

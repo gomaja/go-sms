@@ -24,6 +24,8 @@ func TestEncodeReportSelection(t *testing.T) {
 		{"locking", "ı", []sms.EncoderOption{sms.WithCharset(charset.Turkish)}, sms.EncodeDiagnostics{Alphabet: tpdu.Alpha7Bit, LockingNLI: charset.Turkish}},
 		{"shift", "ş", []sms.EncoderOption{sms.WithShiftCharset(charset.Turkish)}, sms.EncodeDiagnostics{Alphabet: tpdu.Alpha7Bit, SingleShiftNLI: charset.Turkish}},
 		{"both", "hello ت؎", []sms.EncoderOption{sms.WithCharset(charset.Urdu)}, sms.EncodeDiagnostics{Alphabet: tpdu.Alpha7Bit, LockingNLI: charset.Urdu, SingleShiftNLI: charset.Urdu}},
+		{"mixed", "ĞÁ", []sms.EncoderOption{sms.WithLockingCharset(charset.Turkish), sms.WithShiftCharset(charset.Spanish)}, sms.EncodeDiagnostics{LockingNLI: charset.Turkish, SingleShiftNLI: charset.Spanish}},
+		{"same before mixed", "ಂA", []sms.EncoderOption{sms.WithShiftCharset(charset.Urdu), sms.WithCharset(charset.Kannada)}, sms.EncodeDiagnostics{LockingNLI: charset.Kannada, SingleShiftNLI: charset.Kannada}},
 		{"fallback", "😁", []sms.EncoderOption{sms.WithSubstituteFunc(nil)}, sms.EncodeDiagnostics{Alphabet: tpdu.AlphaUCS2}},
 		{"binary", "\xff", []sms.EncoderOption{sms.WithSubstituteFunc(nil), sms.As8Bit}, sms.EncodeDiagnostics{Alphabet: tpdu.Alpha8Bit}},
 		{"UCS2", "\x00a", []sms.EncoderOption{sms.WithSubstituteFunc(nil), sms.AsUCS2}, sms.EncodeDiagnostics{Alphabet: tpdu.AlphaUCS2}},
@@ -45,6 +47,15 @@ func TestEncodeReportSelection(t *testing.T) {
 			require.Equal(t, plain, pdus)
 		})
 	}
+}
+
+func TestMixedLanguageRoundTrip(t *testing.T) {
+	parts, d, err := sms.EncodeReport([]byte("ĞÁ"), sms.WithAllCharsets)
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	require.Equal(t, sms.EncodeDiagnostics{LockingNLI: charset.Turkish, SingleShiftNLI: charset.Spanish}, d)
+	require.Equal(t, tpdu.UserData{0x0b, 0x1b, 0x41}, parts[0].UD)
+	require.Equal(t, "ĞÁ", decoded(t, receive(t, parts)))
 }
 
 func TestEncoderSubstituteOnce(t *testing.T) {
@@ -98,6 +109,8 @@ func TestEncodeReportErrorsBeforeCounters(t *testing.T) {
 		{"unencodable substitute", "a😁", sms.WithSubstitute('😁'), gsm7.ErrUnencodable{Offset: 1, Rune: '😁'}},
 		{"DCS conflict", "a😁", sms.WithTemplateOption(tpdu.DCS(0x80)), sms.ErrDcsConflict},
 		{"compressed", "x", sms.WithTemplateOption(tpdu.DCS(0x20)), sms.ErrCompressedUserData},
+		{"command packet text", "hello", sms.WithTemplate(tpdu.TPDU{UDH: tpdu.UserDataHeader{{ID: tpdu.IEICommandPacket}}}), tpdu.ErrInvalid},
+		{"response packet UCS2", "ab", sms.WithTemplate(tpdu.TPDU{DCS: tpdu.DcsUCS2Data, UDH: tpdu.UserDataHeader{{ID: tpdu.IEIResponsePacket}}}), tpdu.ErrInvalid},
 		{"invalid header", "😁", sms.WithTemplateOption(tpdu.WithUDH(tpdu.UserDataHeader{{ID: tpdu.IEIConcat8Bit}})), tpdu.ErrPresegmentedHeader},
 		{"too long", strings.Repeat("a", 153*255) + "😁", sms.AsSubmit, tpdu.ErrTooManySegments},
 	} {

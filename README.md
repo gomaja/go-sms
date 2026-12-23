@@ -163,8 +163,10 @@ func counters(lastUsedTPMR int) *sms.Encoder {
 `sms.EncodeReport` and `Encoder.EncodeReport` return the TPDUs plus the
 chosen alphabet, locking and single-shift language identifiers (zero for
 default tables), and any substitutions. The encoder validates UTF-8 and
-tries lossless GSM7 first, including enabled national tables. Its usual
-fallback is big-endian UTF-16 under the UCS2 DCS.
+tries lossless GSM7 first. It tries enabled locking and single-shift tables
+individually, then same-language pairs, then mixed pairs in option order
+(TS 23.038 §§6.2.1.2.2–6.2.1.2.3). Its usual fallback is big-endian UTF-16
+under the UCS2 DCS.
 
 Use `WithSubstitute` only when changing the text is acceptable. If no enabled
 table can represent the whole message, the encoder makes one pass with the
@@ -194,8 +196,9 @@ RP-ERROR, pass `tpdu.RPError` and set `FCS`. Use `TPDU.Clone()` for an
 independent copy, including header values and retained wire data.
 
 SIM/USIM Toolkit security header identifiers span `0x70`–`0x7f`. Command
-Packet (`0x70`) and Response Packet (`0x71`) IEs have empty data. When the
-application expects a UICC Response Packet despite a clear TP-UDHI, pass
+Packet (`0x70`) and Response Packet (`0x71`) IEs have empty data and require
+uncompressed 8-bit coding in `sms.Encode` and `TPDU.Segment` (TS 31.115 §4.1).
+When the application expects a UICC Response Packet despite a clear TP-UDHI, pass
 the complete TP-UD starting at TP-UDHL to `tpdu.ParseUserDataAssumingHeader`.
 It validates the header and returns the payload as a slice of the input.
 The caller identifies and processes the packet (TS 31.115 §§4.1–4.5).

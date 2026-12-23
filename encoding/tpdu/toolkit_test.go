@@ -74,6 +74,8 @@ func TestSegmentToolkit(t *testing.T) {
 	}
 }
 
+// A proprietary IE keeps the split tests independent of the binary-only
+// Command and Response Packet identifiers.
 // The first-only IE rule applies independently of the DCS (3GPP TS 23.040
 // Section 9.2.3.24.7). Exercise both splits, including a second boundary
 // shifted by a short first segment. Secured SMS-PP itself uses 8-bit data
@@ -102,7 +104,7 @@ func TestSegmentToolkitCoding(t *testing.T) {
 			for _, offset := range tc.offsets {
 				copy(msg[offset:], tc.sequence)
 			}
-			p, err := tpdu.NewDeliver(tc.dcs, tpdu.WithUDH(tpdu.UserDataHeader{{ID: tpdu.IEICommandPacket}}))
+			p, err := tpdu.NewDeliver(tc.dcs, tpdu.WithUDH(tpdu.UserDataHeader{{ID: 0x7e}}))
 			require.NoError(t, err)
 			var opts []tpdu.SegmentationOption
 			if tc.ref16 {
@@ -135,6 +137,43 @@ func TestSegmentToolkitCoding(t *testing.T) {
 	}
 }
 
+func TestSegmentSecuredPacketCoding(t *testing.T) {
+	for _, id := range []byte{tpdu.IEICommandPacket, tpdu.IEIResponsePacket} {
+		for _, dcs := range []tpdu.DCS{0, 0x08, 0x20, 0x24, 0x28, 0x80, 0xe0, 0xf2} {
+			p, err := tpdu.NewSubmit(dcs, tpdu.WithUDH(tpdu.UserDataHeader{{ID: id}}))
+			require.NoError(t, err)
+			for _, n := range []int{0, 2, 300} {
+				requireSegmentFailure(t, *p, make([]byte, n), tpdu.NewEncodeError("udh", tpdu.ErrInvalid))
+			}
+		}
+		// Inspection and forwarding preserve an incoming UCS2 packet.
+		wire := []byte{0x41, 0, 2, 0x91, 0x21, 0, 8, 5, 2, id, 0, 0, 'A'}
+		p := tpdu.TPDU{Direction: tpdu.MO}
+		_, err := p.Inspect(wire)
+		require.NoError(t, err)
+		require.Equal(t, id, p.UDH[0].ID)
+		out, err := p.MarshalBinary()
+		require.NoError(t, err)
+		require.Equal(t, wire, out)
+	}
+}
+
+func TestSegmentToolkitCommand(t *testing.T) {
+	for _, id := range []byte{tpdu.IEICommandPacket, tpdu.IEIResponsePacket} {
+		p, err := tpdu.NewCommand(tpdu.DCS(0x24), tpdu.WithUDH(tpdu.UserDataHeader{{ID: id}}))
+		require.NoError(t, err)
+		parts, err := p.Segment([]byte{0xff, 0x00})
+		require.NoError(t, err)
+		require.Len(t, parts, 1)
+		wire, err := parts[0].MarshalBinary()
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x42, 0, 0, 0, 0, 0, 0, 5, 2, id, 0, 0xff, 0}, wire)
+
+		p.UDH[0].Data = []byte{1}
+		requireSegmentFailure(t, *p, nil, tpdu.NewEncodeError("udh", tpdu.ErrInvalid))
+	}
+}
+
 func TestSegmentToolkitMixed(t *testing.T) {
 	h := tpdu.UserDataHeader{{ID: 0x6f, Data: []byte{1}}, {ID: 0x70}, {ID: 0x80}, {ID: 0x7f}}
 	p, err := tpdu.NewDeliver(tpdu.Dcs8BitData, tpdu.WithUDH(h))
@@ -163,7 +202,7 @@ func TestSegmentToolkitMinimalRoom(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := tpdu.NewSubmit(tc.dcs, tpdu.WithUDH(tpdu.UserDataHeader{
-				{ID: 0x80, Data: make([]byte, tc.padding)}, {ID: tpdu.IEICommandPacket},
+				{ID: 0x80, Data: make([]byte, tc.padding)}, {ID: 0x7e},
 			}))
 			require.NoError(t, err)
 			tail := bytes.Repeat([]byte(tc.single), 4)
@@ -183,7 +222,7 @@ func TestSegmentToolkitMinimalRoom(t *testing.T) {
 func TestSegmentToolkitBoundaryLimit(t *testing.T) {
 	// The message would fit exactly in 255 segments if the escape at
 	// the end of segment 2 could be separated from the following septet.
-	p, err := tpdu.NewSubmit(tpdu.WithUDH(tpdu.UserDataHeader{{ID: tpdu.IEICommandPacket}}))
+	p, err := tpdu.NewSubmit(tpdu.WithUDH(tpdu.UserDataHeader{{ID: 0x7e}}))
 	require.NoError(t, err)
 	msg := make([]byte, 150+254*153)
 	msg[150+152], msg[150+153] = 0x1b, 0x65
