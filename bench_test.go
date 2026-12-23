@@ -23,6 +23,8 @@ func BenchmarkEncode(b *testing.B) {
 		{"MultipartGSM7", strings.Repeat("a", 300), nil},
 		{"Turkish", "İstanbul", []sms.EncoderOption{sms.WithCharset(charset.Turkish)}},
 		{"UTF16", "hello 😁", nil},
+		{"AllCharsetsEarly", "😁" + strings.Repeat("a", 120), []sms.EncoderOption{sms.WithAllCharsets}},
+		{"AllCharsetsLate", strings.Repeat("a", 120) + "😁", []sms.EncoderOption{sms.WithAllCharsets}},
 		{"Substitute", "hello 😁", []sms.EncoderOption{sms.WithSubstitute('?')}},
 	} {
 		msg := []byte(tc.text)

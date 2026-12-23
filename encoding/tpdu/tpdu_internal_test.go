@@ -332,7 +332,7 @@ func TestEncodeUserData(t *testing.T) {
 	}
 	for _, p := range patterns {
 		f := func(t *testing.T) {
-			d, err := p.in.encodeUserData()
+			d, err := p.in.encodeUserData(p.in.maxUDOctets())
 			require.Equal(t, p.err, err)
 			assert.Equal(t, p.out, d)
 		}

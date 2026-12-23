@@ -115,6 +115,27 @@ func DecodeReport(src []byte, options ...DecoderOption) ([]byte, []Replacement, 
 	return d.DecodeReport(src)
 }
 
+// EncodablePrefix returns the byte length of the longest valid UTF-8 prefix
+// of src that the given locking and single shift tables can encode without
+// substitution. It uses the tables of WithCharset and WithExtCharset and
+// does not allocate an output buffer.
+func EncodablePrefix(src []byte, locking, shift int) int {
+	set, ext := encoders.get(locking), extEncoders.get(shift)
+	for i := 0; i < len(src); {
+		r, n := utf8.DecodeRune(src[i:])
+		if r == utf8.RuneError && n == 1 {
+			return i
+		}
+		if g, ok := set[r]; !ok || !isCharacter(g) {
+			if g, ok := ext[r]; !ok || !isCharacter(g) {
+				return i
+			}
+		}
+		i += n
+	}
+	return len(src)
+}
+
 // Encode converts the src from UTF-8 to unpacked GSM7.
 //
 // It is the same as NewEncoder(options...).Encode(src). See Encoder.Encode

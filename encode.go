@@ -191,7 +191,8 @@ func (e *Encoder) defaultCounters() {
 // Header IEs require segment-specific construction, so Encode accepts them
 // only for single messages. Other IEs, such as port addressing, are repeated.
 // A template must have no concatenation IE and any Command or Response
-// Packet IE must have empty data. Replace ignored headers before splitting.
+// Packet IE requires empty IE data and 8-bit coding. Replace ignored headers
+// before splitting.
 //
 // The errors of tpdu.TPDU.Segment are returned too, and can be matched with
 // errors.Is or errors.As: tpdu.ErrOddUCS2Length for a UCS2 message of odd length,
@@ -230,6 +231,15 @@ func (e *Encoder) encode(msg []byte) ([]tpdu.TPDU, EncodeDiagnostics, error) {
 	}
 	e.defaultCounters()
 	alpha := e.pdu.Alphabet()
+	// Reject text before UTF-8 conversion or a substitution callback can
+	// change a secured packet (3GPP TS 31.115 Section 4.1).
+	if alpha != tpdu.Alpha8Bit {
+		for _, ie := range e.pdu.UDH {
+			if ie.ID == tpdu.IEICommandPacket || ie.ID == tpdu.IEIResponsePacket {
+				return nil, EncodeDiagnostics{}, tpdu.NewEncodeError("udh", tpdu.ErrInvalid)
+			}
+		}
+	}
 	raw := alpha == tpdu.Alpha8Bit || alpha == tpdu.AlphaUCS2
 	if raw && e.sub != nil {
 		return nil, EncodeDiagnostics{}, ErrSubstituteUnsupported
@@ -251,16 +261,11 @@ func (e *Encoder) encode(msg []byte) ([]tpdu.TPDU, EncodeDiagnostics, error) {
 	if err != nil {
 		return nil, EncodeDiagnostics{}, err
 	}
-	for i := range pdus {
-		// Segment caps each disjoint UD at its length. Encoded text already
-		// belongs to this call, so only raw caller data needs another copy.
-		if raw {
-			pdus[i] = pdus[i].Clone()
-		} else {
-			data := pdus[i].UD
-			pdus[i].UD = nil
-			pdus[i] = pdus[i].Clone()
-			pdus[i].UD = data
+	// Segment owns the template fields and caps each disjoint UD at its
+	// length. Only raw message data still belongs to the caller.
+	if raw {
+		for i := range pdus {
+			pdus[i].UD = slices.Clone(pdus[i].UD)
 		}
 	}
 	return pdus, report, nil

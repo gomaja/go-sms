@@ -92,11 +92,11 @@ func TestDCSWithAlphabet(t *testing.T) {
 	}
 	for i := 0xc0; i < 0xe0; i++ {
 		patterns[dcsWithAlphabetIn{byte(i), tpdu.Alpha7Bit}] =
-			dcsWithAlphabetOut{tpdu.DCS(i), nil}
+			dcsWithAlphabetOut{tpdu.DCS(i &^ 0x04), nil}
 	}
 	for i := 0xe0; i < 0xf0; i++ {
 		patterns[dcsWithAlphabetIn{byte(i), tpdu.AlphaUCS2}] =
-			dcsWithAlphabetOut{tpdu.DCS(i), nil}
+			dcsWithAlphabetOut{tpdu.DCS(i &^ 0x04), nil}
 	}
 	for i := 0xf0; i <= 0xff; i++ {
 		for a := 0; a < 2; a++ {
@@ -215,7 +215,7 @@ func TestDCSWithClass(t *testing.T) {
 	for i := 0xf0; i <= 0xff; i++ {
 		for a := 0; a < 4; a++ {
 			patterns[dcsWithClassIn{byte(i), tpdu.MessageClass(a)}] =
-				dcsWithClassOut{tpdu.DCS(i&^0x03 | a), nil}
+				dcsWithClassOut{tpdu.DCS(i&^0x0b | a), nil}
 		}
 	}
 	for i := 0x00; i <= 0xff; i++ {

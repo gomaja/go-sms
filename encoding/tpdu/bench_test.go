@@ -78,6 +78,25 @@ func BenchmarkTPDU(b *testing.B) {
 	}
 }
 
+func BenchmarkMarshalAddress(b *testing.B) {
+	addr := tpdu.Address{TOA: 0xd0, Addr: "Example"}
+	for _, tc := range []struct {
+		name string
+		p    tpdu.TPDU
+	}{
+		{"Command", tpdu.TPDU{Direction: tpdu.MO, FirstOctet: 2, DA: addr, UD: []byte("cmd")}},
+		{"StatusReport", tpdu.TPDU{Direction: tpdu.MT, FirstOctet: 2, RA: addr, DCS: tpdu.Dcs8BitData, UD: []byte("ack")}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				if _, err := tc.p.MarshalBinary(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkSegment(b *testing.B) {
 	p, err := tpdu.NewSubmit(tpdu.Dcs8BitData)
 	if err != nil {

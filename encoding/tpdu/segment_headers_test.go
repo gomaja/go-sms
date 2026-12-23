@@ -37,6 +37,28 @@ func TestContinuationHeader(t *testing.T) {
 	require.False(t, tpdu.UserDataHeader{{ID: 0x22}}.HasToolkitSecurityHeader())
 }
 
+func TestSegmentHeaderOwnership(t *testing.T) {
+	for _, toolkit := range []bool{false, true} {
+		for _, size := range []int{1, 300} {
+			h := tpdu.UserDataHeader{{ID: 5, Data: []byte{1, 2, 3, 4}}}
+			if toolkit {
+				h = append(h, tpdu.InformationElement{ID: tpdu.IEICommandPacket})
+			}
+			p, err := tpdu.NewSubmit(tpdu.Dcs8BitData, tpdu.WithUDH(h))
+			require.NoError(t, err)
+			parts, err := p.Segment(make([]byte, size))
+			require.NoError(t, err)
+			for i := range parts {
+				port, ok := parts[i].UDH.IE(5)
+				require.True(t, ok)
+				require.Equal(t, []byte{1, 2, 3, 4}, port.Data)
+				port.Data[0]++
+				require.Equal(t, []byte{1, 2, 3, 4}, p.UDH[0].Data)
+			}
+		}
+	}
+}
+
 func TestSegmentReplyAddress(t *testing.T) {
 	// TS 23.040 Section 9.2.3.24.10.1.17 limits the alternate Reply Address
 	// to the first segment. Only the Toolkit changes concat IE ordering.

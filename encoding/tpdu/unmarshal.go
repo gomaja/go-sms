@@ -16,8 +16,8 @@ import "github.com/gomaja/go-sms/encoding/gsm7"
 // TP-FCS are decoded, as "the receiver shall not examine the other field"
 // (3GPP TS 23.040 Sections 9.2.2.1a and 9.2.2.2a), so whatever follows the
 // TP-FCS is accepted, and FailureCause returns 0xFF. Those octets are kept,
-// and MarshalBinary writes them back while the fields they would have
-// decoded to are left empty. The whole report is limited to 232 octets by
+// and MarshalBinary writes them back while the report is unchanged,
+// including its TP-FCS. The whole report is limited to 232 octets by
 // 3GPP TS 24.011 Section 8.2.5.3, Figure 8.7: "TPDU Maximum length 232
 // octets". This also bounds a report with octets discarded after its TP-UD
 // under TS 23.040 Section 9.2.3.27; its defined fields must still fit the
@@ -89,7 +89,8 @@ func (t *TPDU) unmarshalBinary(src []byte, r *decodeRecorder) (err error) {
 		// it were an 'SMS-DELIVER' but store the message exactly as received".
 		r.note("tpdu.firstOctet", 0, ErrReserved)
 	}
-	if (st == SmsDeliverReport || st == SmsSubmitReport) && t.FirstOctet&foReportUnused != 0 {
+	unused := (st == SmsDeliverReport || st == SmsSubmitReport) && t.FirstOctet&foReportUnused != 0
+	if unused {
 		// 3GPP TS 23.040 Sections 9.2.2.1a and 9.2.2.2a: RP-ACK receivers
 		// "shall ignore them"; RP-ERROR receivers "shall not examine the
 		// other field".
@@ -113,6 +114,14 @@ func (t *TPDU) unmarshalBinary(src []byte, r *decodeRecorder) (err error) {
 	}
 	if err != nil {
 		return NewDecodeError(st.String(), 1, err)
+	}
+	if unused && t.RPMessage == RPAck {
+		// Compare like encodings so discarded trailing octets and zeroed
+		// septet padding do not count as edits. Inspect can retain rejected
+		// fields that cannot be encoded and need no forwarding copy.
+		if report, err := t.marshalReport(st); err == nil {
+			t.receivedReport = report
+		}
 	}
 	return nil
 }
@@ -334,8 +343,8 @@ func (t *TPDU) unmarshalFCS(src []byte) (int, error) {
 	}
 }
 
-// unmarshalUnexamined keeps the octets that follow the TP-FCS, at src[ri:],
-// of a report whose fields are not examined, and reports whether it is one.
+// unmarshalUnexamined keeps the entire report if the fields after TP-FCS
+// are not examined, and reports whether it did so.
 //
 // src follows the first octet, so the report, which is not examined, must
 // still be no longer than a TPDU can be.
@@ -348,7 +357,8 @@ func (t *TPDU) unmarshalUnexamined(src []byte, ri int) (bool, error) {
 		// TP-PI, which are not examined.
 		return true, NewDecodeError("pi", ri, ErrOverlength)
 	}
-	t.unexamined = append([]byte{}, src[ri:]...)
+	t.receivedReport = append([]byte{byte(t.FirstOctet)}, src...)
+	t.opaqueReport = true
 	return true, nil
 }
 
