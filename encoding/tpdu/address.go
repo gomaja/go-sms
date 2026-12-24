@@ -8,6 +8,7 @@ import (
 
 	"github.com/gomaja/go-sms/encoding/gsm7"
 	"github.com/gomaja/go-sms/encoding/semioctet"
+	"github.com/gomaja/go-sms/internal/septet"
 )
 
 // Address represents a phone number.
@@ -128,17 +129,13 @@ func (a *Address) MarshalBinary() (dst []byte, err error) {
 		if l > maxAddressLength {
 			return nil, NewEncodeError("addr", ErrOverlength)
 		}
-		addr, err = gsm7.Pack7Bit(addr, 0)
-		if err != nil {
-			return nil, NewEncodeError("addr", err)
-		}
 	} else if l > limit {
 		return nil, NewEncodeError("addr", ErrOverlength)
 	}
 	dst = make([]byte, 0, headerLen+(l+1)/2)
 	dst = append(dst, byte(l), toa)
 	if ton == TonAlphanumeric {
-		return append(dst, addr...), nil
+		return septet.Append(dst, addr, 0), nil
 	}
 	if ton == TonExtension {
 		dst = append(dst, a.ExtendedTOA)

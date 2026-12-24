@@ -17,8 +17,7 @@ type Counter interface {
 }
 
 type segmentationConfig struct {
-	// concat IE factory
-	ief func(msgCount int, segCount int, segment int) InformationElement
+	ref16 bool
 
 	// concat ref generator
 	cr Counter
@@ -29,6 +28,15 @@ type segmentationConfig struct {
 
 // SegmentationOption provides an option to modify the behaviour of segmentation.
 type SegmentationOption func(*segmentationConfig)
+
+// Only a caller supplying options needs an addressable configuration.
+func segmentOptions(options []SegmentationOption) segmentationConfig {
+	var cfg segmentationConfig
+	for _, o := range options {
+		o(&cfg)
+	}
+	return cfg
+}
 
 // Segment returns the set of SMS TPDUs required to transmit the message.
 //
@@ -48,8 +56,9 @@ type SegmentationOption func(*segmentationConfig)
 // comes first. Otherwise it follows the template IEs.
 //
 // A template with a concatenation IE returns ErrPresegmentedHeader. A
-// Command or Response Packet IE requires empty IE data and uncompressed
-// 8-bit coding, otherwise Segment returns ErrInvalid.
+// Toolkit security IE requires empty data. Command and Response Packet
+// IEs additionally require uncompressed 8-bit coding. Segment returns
+// ErrInvalid for a violation.
 // Multipart messages reject ignored raw headers (ErrIgnoredHeader, replace
 // with SetUDH) and EMS or E-Mail Header IEs (ErrSegmentSpecificHeader).
 // These errors are wrapped in an EncodeError for udh.
@@ -91,12 +100,11 @@ type SegmentationOption func(*segmentationConfig)
 //
 // Each segment owns a copy of the template fields, including every IE's
 // data. Reserved bits in the MWI and class coding groups are cleared.
-// The UDs share the array of the message, with their capacity limited to their
-// length, so appending to one changes neither another nor the message.
+// Each UD is independent of msg and has capacity limited to its length.
 func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error) {
-	cfg := segmentationConfig{newInfoElement, nil, nil}
-	for _, o := range options {
-		o(&cfg)
+	var cfg segmentationConfig
+	if len(options) != 0 {
+		cfg = segmentOptions(options)
 	}
 	st := t.SmsType()
 	switch st {
@@ -125,7 +133,7 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 		}
 		t = t.Clone()
 		if len(msg) > 0 {
-			t.UD = slices.Clip(msg)
+			t.UD = slices.Clip(slices.Clone(msg))
 		}
 		if cfg.mr != nil && allocatesMR(st) {
 			t.MR = byte(cfg.mr.Count())
@@ -134,7 +142,11 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 	}
 
 	// Every segment has a UDHL and a concatenation IE.
-	overhead := 1 + cfg.ief(0, 0, 0).marshalledLen()
+	concatLen := 3
+	if cfg.ref16 {
+		concatLen++
+	}
+	overhead := 3 + concatLen // UDHL, IEI, IEDL and concat data
 	first := t.blockSize(overhead + t.UDH.UDHL())
 	hasToolkit := t.UDH.HasToolkitSecurityHeader()
 	rest := t.UDH.continuationHeader()
@@ -158,6 +170,10 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 	firstHeader := t.UDH
 	t.UDH = nil // copy the inherited IEs directly into each new header
 	pdus := make([]TPDU, count)
+	// Allocate the descriptors and concatenation data once. Capacity limits
+	// keep every segment independent even when an application appends to it.
+	headers := make(UserDataHeader, len(firstHeader)+1+(count-1)*(len(rest)+1))
+	refs := make([]byte, count*concatLen)
 	for i := range chunks {
 		p := t.Clone()
 		switch {
@@ -171,8 +187,11 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 		if i > 0 {
 			header = rest
 		}
-		concat := cfg.ief(concatRef, count, i+1)
-		udh := make(UserDataHeader, 0, len(header)+1)
+		data := refs[:concatLen:concatLen]
+		refs = refs[concatLen:]
+		concat := concatElement(data, concatRef, count, i+1)
+		udh := headers[: 0 : len(header)+1]
+		headers = headers[cap(udh):]
 		if hasToolkit {
 			// 3GPP TS 31.115 Sections 4.3 and 4.5 show this order.
 			udh = append(udh, concat)
@@ -181,7 +200,7 @@ func (t TPDU) Segment(msg []byte, options ...SegmentationOption) ([]TPDU, error)
 			udh = header.appendTo(udh)
 			udh = append(udh, concat)
 		}
-		p.SetUDH(udh)
+		p.setOwnedUDH(udh)
 		p.UD = chunks[i]
 		pdus[i] = p
 	}
@@ -205,9 +224,13 @@ func (t *TPDU) checkSegmentHeader(multipart bool) error {
 			// Secured SMS-PP uses binary data (TS 31.115 Section 4.1).
 			// SMS-COMMAND carries octets without TP-DCS (TS 23.040 Section 9.2.2.4).
 			binary := t.SmsType() == SmsCommand || (t.DCS.Alphabet() == Alpha8Bit && !t.DCS.Compressed())
-			if len(ie.Data) != 0 || !binary {
+			if !binary {
 				invalidPacket = true
 			}
+		}
+		// TS 23.040 §9.2.3.24.7 requires zero IEDL for the whole range.
+		if IsToolkitSecurityHeader(ie.ID) && len(ie.Data) != 0 {
+			invalidPacket = true
 		}
 		// EMS objects and E-Mail Header lengths depend on the segment
 		// (3GPP TS 23.040 Sections 9.2.3.24.10 and 9.2.3.24.11).
@@ -257,7 +280,7 @@ const maxSegments = 255
 //
 // By default 8bit reference numbers are used.
 var With16BitConcatRef = func(so *segmentationConfig) {
-	so.ief = newInfoElement16bit
+	so.ref16 = true
 }
 
 // WithMR provides an MR generator to provide the TP-MR field for TPDUs.
@@ -284,19 +307,17 @@ func WithConcatRef(cr Counter) SegmentationOption {
 	}
 }
 
-func newInfoElement(msgCount, segCount, segment int) InformationElement {
-	ie := InformationElement{}
-	ie.ID = IEIConcat8Bit
-	ie.Data = []byte{byte(msgCount), byte(segCount), byte(segment)}
-	return ie
-}
-
-func newInfoElement16bit(msgCount, segCount, segment int) InformationElement {
-	ie := InformationElement{}
-	ie.ID = IEIConcat16Bit
-	ie.Data = []byte{0, 0, byte(segCount), byte(segment)}
-	binary.BigEndian.PutUint16(ie.Data, uint16(msgCount))
-	return ie
+// TS 23.040 §§9.2.3.24.1 and 9.2.3.24.8 differ only in reference width.
+func concatElement(data []byte, ref, total, seq int) InformationElement {
+	id := IEIConcat8Bit
+	if len(data) == 4 {
+		id = IEIConcat16Bit
+		binary.BigEndian.PutUint16(data, uint16(ref))
+	} else {
+		data[0] = byte(ref)
+	}
+	data[len(data)-2], data[len(data)-1] = byte(total), byte(seq)
+	return InformationElement{ID: id, Data: data}
 }
 
 // SplitUserData is SplitUserDataWithLimits with the same limit for every chunk.
@@ -315,8 +336,8 @@ func SplitUserData(ud []byte, alpha Alphabet, limit int) ([][]byte, error) {
 // reported against the whole input. A limit that cannot fit the next character
 // returns an EncodeError for sm wrapping ErrOverlength.
 //
-// The chunks share ud's backing array with capacity limited to length. Their
-// number is unlimited. Empty input and errors return no chunks.
+// Chunks own a copy of ud. Each has capacity limited to its length.
+// The count is unlimited. Empty input and errors return no chunks.
 func SplitUserDataWithLimits(ud []byte, alpha Alphabet, firstLimit, nextLimit int) ([][]byte, error) {
 	if firstLimit <= 0 || nextLimit <= 0 || alpha < Alpha7Bit || alpha >= AlphaReserved {
 		return nil, ErrInvalid
@@ -336,7 +357,19 @@ func splitUserData(ud []byte, alpha Alphabet, limits splitLimits) ([][]byte, err
 	if limits.first <= 0 {
 		return nil, NewEncodeError("sm", ErrOverlength)
 	}
-	var chunks [][]byte
+	if len(ud) == 0 {
+		return nil, nil
+	}
+	// A character straddling a cut can require additional chunks. Estimate
+	// without adding the limits to the length since either can be MaxInt.
+	count := 1
+	if len(ud) > limits.first && limits.next > 0 {
+		count += 1 + (len(ud)-limits.first-1)/limits.next
+	}
+	if limits.max > 0 {
+		count = min(count, limits.max)
+	}
+	chunks := make([][]byte, 0, count)
 	limit := limits.first
 	for remaining := ud; len(remaining) > 0; {
 		if limits.max > 0 && len(chunks) == limits.max {
@@ -349,6 +382,12 @@ func splitUserData(ud []byte, alpha Alphabet, limits splitLimits) ([][]byte, err
 		chunks = append(chunks, remaining[:n:n])
 		remaining = remaining[n:]
 		limit = limits.next
+	}
+	// Wait until all cuts succeed before copying a potentially oversized input.
+	owned := slices.Clone(ud)
+	for i, chunk := range chunks {
+		n := len(chunk)
+		chunks[i], owned = owned[:n:n], owned[n:]
 	}
 	return chunks, nil
 }

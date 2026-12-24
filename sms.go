@@ -84,14 +84,22 @@ func (d *DecodeDiagnostics) unpaired(segment, offset int, unit uint16) {
 	r.UCS2 = append(r.UCS2, ucs2.Replacement{Offset: offset, Unit: unit})
 }
 
-func decode(segments []*tpdu.TPDU, options []DecodeOption, collectReport bool) ([]byte, DecodeDiagnostics, error) {
-	var report DecodeDiagnostics
-	cfg := DecodeConfig{}
+func decodeOptions(options []DecodeOption) []tpdu.UDDecodeOption {
+	var cfg DecodeConfig
 	for _, option := range options {
 		option.ApplyDecodeOption(&cfg)
 	}
-	if len(cfg.dopts) == 0 {
-		cfg.dopts = []tpdu.UDDecodeOption{tpdu.WithAllCharsets}
+	return cfg.dopts
+}
+
+func decode(segments []*tpdu.TPDU, options []DecodeOption, collectReport bool) ([]byte, DecodeDiagnostics, error) {
+	var report DecodeDiagnostics
+	var dopts []tpdu.UDDecodeOption
+	if len(options) != 0 {
+		dopts = decodeOptions(options)
+	}
+	if len(dopts) == 0 {
+		dopts = []tpdu.UDDecodeOption{tpdu.WithAllCharsets}
 	}
 	n := 0
 	for _, s := range segments {
@@ -104,7 +112,10 @@ func decode(segments []*tpdu.TPDU, options []DecodeOption, collectReport bool) (
 		}
 		n += len(s.UD)
 	}
-	m := make([]byte, 0, n)
+	var m []byte
+	if len(segments) != 1 || n == 0 || segments[0].Alphabet() != tpdu.Alpha7Bit {
+		m = make([]byte, 0, n)
+	}
 	// A high surrogate at the end of one UD can pair only with the first
 	// unit of the next nonempty UCS2 UD (RFC 2781 §2.2).
 	var dangling ucs2.ErrDanglingSurrogate
@@ -127,11 +138,16 @@ func decode(segments []*tpdu.TPDU, options []DecodeOption, collectReport bool) (
 				dangling = nil
 			}
 		}
+		if a == tpdu.Alpha8Bit {
+			// Copy binary payloads directly into the final buffer.
+			m = append(m, ud...)
+			continue
+		}
 		var d []byte
 		var err error
 		if collectReport {
 			r := SegmentDecodeReport{Segment: segIdx}
-			d, r.GSM7, r.UCS2, err = tpdu.DecodeUserDataReport(ud, s.UDH, a, cfg.dopts...)
+			d, r.GSM7, r.UCS2, err = tpdu.DecodeUserDataReport(ud, s.UDH, a, dopts...)
 			if dangling != nil {
 				// A replacement at offset zero belongs to the prepended
 				// unit. Otherwise the decoder consumed it as part of a pair.
@@ -151,7 +167,7 @@ func decode(segments []*tpdu.TPDU, options []DecodeOption, collectReport bool) (
 				report.Segments = append(report.Segments, r)
 			}
 		} else {
-			d, err = tpdu.DecodeUserData(ud, s.UDH, a, cfg.dopts...)
+			d, err = tpdu.DecodeUserData(ud, s.UDH, a, dopts...)
 		}
 		dangling, _ = err.(ucs2.ErrDanglingSurrogate)
 		if err != nil && dangling == nil {
@@ -161,7 +177,11 @@ func decode(segments []*tpdu.TPDU, options []DecodeOption, collectReport bool) (
 			danglingSeg, danglingOff = segIdx, len(s.UD)-2
 			danglingUnit = binary.BigEndian.Uint16(dangling)
 		}
-		m = append(m, d...)
+		if m == nil {
+			m = d // single nonempty GSM7 segment, already independently decoded
+		} else {
+			m = append(m, d...)
+		}
 	}
 	if dangling != nil {
 		m = utf8.AppendRune(m, utf8.RuneError)
@@ -176,9 +196,10 @@ func decode(segments []*tpdu.TPDU, options []DecodeOption, collectReport bool) (
 // to reassemble a complete message and are in the correct order.
 //
 // It returns false if any segment is nil, or if the segments differ in type
-// or address, as the reference number only identifies a message "together
-// with the originating address and Service Centre address" (3GPP TS 23.040
-// Section 9.2.3.24.1). The address compared is the one the TPDU type has: the
+// or address, including application ports. The reference number identifies
+// a message "together with the originating address and Service Centre
+// address" (3GPP TS 23.040 Section 9.2.3.24.1).
+// The address compared is the one the TPDU type has, namely the
 // TP-OA of an SMS-DELIVER and the TP-DA of an SMS-SUBMIT. For an SMS-SUBMIT
 // the originator is not in the TPDU, so the caller must ensure the segments
 // come from one originator, as the Collector does with WithOriginator.
@@ -194,7 +215,13 @@ func IsCompleteMessage(segments []*tpdu.TPDU) bool {
 		return false
 	}
 	first := segments[0]
+	// TS 23.040 §§9.2.3.24.3 and 9.2.3.24.4 require the same application
+	// port addressing IE on every segment, including the first.
+	ports, _ := first.UDH.PortAddress()
 	for i, s := range segments {
+		if got, _ := s.UDH.PortAddress(); got != ports {
+			return false
+		}
 		if s.SmsType() != first.SmsType() || peer(s) != peer(first) {
 			return false
 		}

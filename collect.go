@@ -391,9 +391,10 @@ func (c *Collector) Pipes() []Pipe {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.init()
-	pipes := c.orderedPipes()
-	out := make([]Pipe, len(pipes))
-	for i, p := range pipes {
+	out := make([]Pipe, len(c.pipes))
+	i := 0
+	for e := c.order.Front(); e != nil; e = e.Next() {
+		p := e.Value.(*pipe)
 		out[i] = Pipe{
 			SmsType:    p.key.st,
 			Originator: p.key.originator,
@@ -406,6 +407,7 @@ func (c *Collector) Pipes() []Pipe {
 			Received:   p.frags,
 			Segments:   cloneSegments(p.segments),
 		}
+		i++
 	}
 	return out
 }
@@ -488,6 +490,9 @@ func (o originatorOption) ApplyCollectOption(cfg *CollectConfig) {
 // be checked by the MS unless the application specifically requires such a
 // check", or any other context the application needs to keep apart.
 //
+// Application ports, including their addressing scheme, must also agree
+// (TS 23.040 §§9.2.3.24.3 and 9.2.3.24.4). Reserved ports are ignored.
+//
 // A segment that duplicates one already collected, by its sequence number, is
 // rejected with ErrDuplicateSegment, and the first one is kept.
 //
@@ -502,9 +507,9 @@ func (o originatorOption) ApplyCollectOption(cfg *CollectConfig) {
 // returns. The TPDUs returned are not used by the Collector, and belong to
 // the caller.
 func (c *Collector) Collect(pdu *tpdu.TPDU, options ...CollectOption) ([]*tpdu.TPDU, error) {
-	cfg := CollectConfig{}
-	for _, option := range options {
-		option.ApplyCollectOption(&cfg)
+	var cfg CollectConfig
+	if len(options) != 0 {
+		cfg = collectOptionsFor(options)
 	}
 	segments, abandoned, err := c.collect(pdu, cfg)
 	// Each abandoned reassembly is marked done even if the handler panics,
@@ -521,9 +526,17 @@ func (c *Collector) Collect(pdu *tpdu.TPDU, options ...CollectOption) ([]*tpdu.T
 	return segments, err
 }
 
-// collect collects the TPDU, and returns the segments of the message it
-// completes, if any, and the reassemblies it abandoned to keep within the
-// limit, which the caller must settle, and then mark as done.
+// Keep the common case without options off the heap.
+func collectOptionsFor(options []CollectOption) CollectConfig {
+	var cfg CollectConfig
+	for _, option := range options {
+		option.ApplyCollectOption(&cfg)
+	}
+	return cfg
+}
+
+// collect returns completed segments and any abandoned reassemblies that
+// the caller must settle outside the lock and then mark as done.
 func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []*pipe, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -548,25 +561,26 @@ func (c *Collector) collect(pdu *tpdu.TPDU, cfg CollectConfig) ([]*tpdu.TPDU, []
 		c.stats.Rejected++
 		return nil, nil, tpdu.ErrUnsupportedSmsType(st)
 	}
-	t := pdu.Clone()
 	// ConcatInfo ignores an IE whose total is 0 or whose sequence number is 0
 	// or greater than the total, as 3GPP TS 23.040 Sections 9.2.3.24.1 and
 	// 9.2.3.24.8 require, so the TPDU is then on its own, and the sequence
 	// number always indexes the segments of the reassembly, whose key
 	// includes the total.
-	ci, ok := t.ConcatInfo()
+	ci, ok := pdu.ConcatInfo()
 	if !ok || ci.Total < 2 {
 		// short circuit single segment - no need for a pipe
 		c.stats.SingleSegment++
+		t := pdu.Clone()
 		return []*tpdu.TPDU{&t}, nil, nil
 	}
-	key := newPipeKey(&t, cfg.originator, ci)
+	key := newPipeKey(pdu, cfg.originator, ci)
 	p := c.pipes[key]
+	if p != nil && p.segments[ci.Seqno-1] != nil {
+		c.stats.Duplicates++
+		return nil, nil, ErrDuplicateSegment
+	}
+	t := pdu.Clone()
 	if p != nil {
-		if p.segments[ci.Seqno-1] != nil {
-			c.stats.Duplicates++
-			return nil, nil, ErrDuplicateSegment
-		}
 		if p.frags+1 == ci.Total {
 			// The reassembly is complete, so it is removed before its timer
 			// can abandon it. A timer that has fired, but is waiting for the
@@ -664,6 +678,7 @@ type pipeKey struct {
 	originator string
 	// addr is the TP-OA of an SMS-DELIVER, or the TP-DA of an SMS-SUBMIT.
 	addr  tpdu.Address
+	ports tpdu.PortAddress
 	ref16 bool
 	ref   int
 	total int
@@ -677,7 +692,8 @@ func newPipeKey(t *tpdu.TPDU, originator string, ci tpdu.ConcatInfo) pipeKey {
 	if st == tpdu.SmsSubmit {
 		addr = t.DA
 	}
-	return pipeKey{st, originator, addr, ci.Ref16Bit, ci.Ref, ci.Total}
+	ports, _ := t.UDH.PortAddress()
+	return pipeKey{st, originator, addr, ports, ci.Ref16Bit, ci.Ref, ci.Total}
 }
 
 // pipe is a buffer that contains the individual TPDUs in a concatenation set

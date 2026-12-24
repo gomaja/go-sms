@@ -2,7 +2,11 @@
 
 package gsm7
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/gomaja/go-sms/internal/septet"
+)
 
 const cr byte = 0x0d
 
@@ -31,24 +35,7 @@ func Pack7Bit(u []byte, fillBits int) ([]byte, error) {
 		return append(u[:0:0], u...), nil
 	}
 	p := make([]byte, 0, (len(u)*7+7+fillBits)/8)
-	var r, s byte
-	rbits := uint(fillBits)
-	for _, s = range u {
-		if rbits == 0 {
-			// no residual bits so not enough for a full octet
-			r = s
-			rbits = 7
-			continue
-		}
-		r = (r | s<<rbits) & 0xff
-		p = append(p, r)
-		r = s >> (8 - rbits)
-		rbits--
-	}
-	if rbits != 0 {
-		p = append(p, r)
-	}
-	return p, nil
+	return septet.Append(p, u, fillBits), nil
 }
 
 // Unpack7Bit unpacks septets, packed into an 8bit array as per the packing
@@ -70,7 +57,11 @@ func Unpack7Bit(p []byte, fillBits int) []byte {
 	if len(p) == 0 {
 		return append(p[:0:0], p...)
 	}
-	u := make([]byte, 0, (len(p)*8+6+fillBits)/7)
+	size := (len(p)*8 - fillBits) / 7
+	if fillBits != 0 {
+		size++ // first, partial septet is discarded below
+	}
+	u := make([]byte, 0, size)
 	var r byte
 	var rbits uint
 	if fillBits != 0 {

@@ -5,7 +5,7 @@ package tpdu
 import (
 	"bytes"
 
-	"github.com/gomaja/go-sms/encoding/gsm7"
+	"github.com/gomaja/go-sms/internal/septet"
 )
 
 // MarshalBinary marshals a SMS TPDU into the corresponding byte array.
@@ -134,11 +134,10 @@ func (t *TPDU) marshalCommand() ([]byte, error) {
 	if err != nil {
 		return nil, NewEncodeError("ud", err)
 	}
-	b := make([]byte, 0, 5+len(da)+len(cd))
+	b := make([]byte, 0, 5+len(da)+cd.size)
 	b = append(b, byte(t.FirstOctet), t.MR, t.PID, t.CT, t.MN)
 	b = append(b, da...)
-	b = append(b, cd...)
-	return b, nil
+	return cd.appendTo(b), nil
 }
 
 func (t *TPDU) marshalDeliver() ([]byte, error) {
@@ -146,7 +145,7 @@ func (t *TPDU) marshalDeliver() ([]byte, error) {
 	if err != nil {
 		return nil, NewEncodeError("oa", err)
 	}
-	scts, err := t.SCTS.MarshalBinary()
+	scts, err := t.SCTS.octets()
 	if err != nil {
 		return nil, NewEncodeError("scts", err)
 	}
@@ -154,14 +153,13 @@ func (t *TPDU) marshalDeliver() ([]byte, error) {
 	if err != nil {
 		return nil, NewEncodeError("ud", err)
 	}
-	l := 3 + len(oa) + len(scts) + len(ud)
+	l := 3 + len(oa) + len(scts) + ud.size
 	b := make([]byte, 0, l)
 	b = append(b, byte(t.FirstOctet))
 	b = append(b, oa...)
 	b = append(b, t.PID, byte(t.DCS))
-	b = append(b, scts...)
-	b = append(b, ud...)
-	return b, nil
+	b = append(b, scts[:]...)
+	return ud.appendTo(b), nil
 }
 
 // marshalReport encodes the fields of a DELIVER-REPORT or SUBMIT-REPORT
@@ -184,13 +182,12 @@ func (t *TPDU) marshalReport(st SmsType) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := make([]byte, 0, 1+len(fcs)+len(pi)+len(scts)+len(opt))
+	b := make([]byte, 0, 1+len(fcs)+len(pi)+len(scts)+opt.size)
 	b = append(b, byte(t.FirstOctet))
 	b = append(b, fcs...)
 	b = append(b, pi...)
-	b = append(b, scts...)
-	b = append(b, opt...)
-	return b, nil
+	b = append(b, scts[:]...)
+	return opt.appendTo(b), nil
 }
 
 // piOctets returns the octets of the TP-PI, which are the PI followed by the
@@ -214,31 +211,33 @@ func (t *TPDU) piOctets() []byte {
 	return b
 }
 
-// marshalOptionals returns the TP-PID, TP-DCS, TP-UDL and TP-UD fields of a
-// report, those that follow the TP-PI and its TP-SCTS, that are announced by
-// the pi.
-func (t *TPDU) marshalOptionals(pi PI, room int) ([]byte, error) {
+// marshalOptionals lays out TP-PID, TP-DCS, TP-UDL and TP-UD after
+// TP-PI and any TP-SCTS (TS 23.040 §9.2.3.27).
+func (t *TPDU) marshalOptionals(pi PI, room int) (userDataLayout, error) {
 	if !pi.UDL() {
 		room++ // the TP-UDL is absent
 	}
 	if room < 0 {
-		return nil, NewEncodeError("pi", ErrOverlength)
+		return userDataLayout{}, NewEncodeError("pi", ErrOverlength)
 	}
-	var b []byte
+	var opt userDataLayout
+	if pi.UDL() {
+		var err error
+		opt, err = t.encodeUserData(room)
+		if err != nil {
+			return userDataLayout{}, NewEncodeError("ud", err)
+		}
+	}
 	if pi.PID() {
-		b = append(b, t.PID)
+		opt.prefix[opt.fields] = t.PID
+		opt.fields++
 	}
 	if pi.DCS() {
-		b = append(b, byte(t.DCS))
+		opt.prefix[opt.fields] = byte(t.DCS)
+		opt.fields++
 	}
-	if pi.UDL() {
-		ud, err := t.encodeUserData(room)
-		if err != nil {
-			return nil, NewEncodeError("ud", err)
-		}
-		b = append(b, ud...)
-	}
-	return b, nil
+	opt.size += opt.fields
+	return opt, nil
 }
 
 func (t *TPDU) marshalStatusReport() ([]byte, error) {
@@ -246,11 +245,11 @@ func (t *TPDU) marshalStatusReport() ([]byte, error) {
 	if err != nil {
 		return nil, NewEncodeError("ra", err)
 	}
-	scts, err := t.SCTS.MarshalBinary()
+	scts, err := t.SCTS.octets()
 	if err != nil {
 		return nil, NewEncodeError("scts", err)
 	}
-	dt, err := t.DT.MarshalBinary()
+	dt, err := t.DT.octets()
 	if err != nil {
 		return nil, NewEncodeError("dt", err)
 	}
@@ -259,11 +258,11 @@ func (t *TPDU) marshalStatusReport() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := make([]byte, 0, 3+len(ra)+len(scts)+len(dt)+len(pi)+len(opt))
+	b := make([]byte, 0, 3+len(ra)+len(scts)+len(dt)+len(pi)+opt.size)
 	b = append(b, byte(t.FirstOctet), t.MR)
 	b = append(b, ra...)
-	b = append(b, scts...)
-	b = append(b, dt...)
+	b = append(b, scts[:]...)
+	b = append(b, dt[:]...)
 	b = append(b, t.ST)
 	// 3GPP TS 23.040 Section 9.2.2.3: the TP-PI is "Mandatory if any of the
 	// optional parameters following TP-PI is present, otherwise optional."
@@ -271,8 +270,7 @@ func (t *TPDU) marshalStatusReport() ([]byte, error) {
 		return b, nil
 	}
 	b = append(b, pi...)
-	b = append(b, opt...)
-	return b, nil
+	return opt.appendTo(b), nil
 }
 
 func (t *TPDU) marshalSubmit() ([]byte, error) {
@@ -292,14 +290,13 @@ func (t *TPDU) marshalSubmit() ([]byte, error) {
 		return nil, NewEncodeError("vp", err)
 	}
 	fo := t.FirstOctet.WithVPF(t.VP.Format)
-	l := 4 + len(da) + len(ud) + len(vp)
+	l := 4 + len(da) + ud.size + len(vp)
 	b := make([]byte, 0, l)
 	b = append(b, byte(fo), t.MR)
 	b = append(b, da...)
 	b = append(b, t.PID, byte(t.DCS))
 	b = append(b, vp...)
-	b = append(b, ud...)
-	return b, nil
+	return ud.appendTo(b), nil
 }
 
 // rpFCS returns the TP-FCS of a report, which is only present in a report
@@ -333,65 +330,60 @@ func (t *TPDU) keepsUnexamined() bool {
 		t.PI == 0 && len(t.PIExt) == 0 && t.SCTS == (Timestamp{})
 }
 
-// marshalUDH returns the octets of the UDH, including its UDHL, which are
-// those of a UDH that was ignored when unmarshalling if it is kept.
-func (t *TPDU) marshalUDH() ([]byte, error) {
-	if t.keepsIgnoredUDH() {
-		return append([]byte(nil), t.ignoredUDH...), nil
-	}
-	return t.UDH.MarshalBinary()
+// userDataLayout describes the validated suffix so the enclosing TPDU
+// can allocate its final buffer once, including any optional report fields.
+type userDataLayout struct {
+	t                       *TPDU
+	size, header, udl, fill int
+	prefix                  [2]byte
+	fields                  int
 }
 
-// encodeUserData marshals the TP-UDL and the TP-UD, with the UDH, if not nil,
-// and the UD.
-//
-// If the UD is coded as GSM 7 bit then it is assumed to be unpacked septets,
-// which are packed after the UDH and its fill bits. Otherwise, including for
-// compressed data, the UD is encoded as is.
-func (t *TPDU) encodeUserData(room int) (b []byte, err error) {
-	udh, err := t.marshalUDH()
-	if err != nil {
-		return nil, NewEncodeError("udh", err)
-	}
-	ud := t.UD
-	alphabet := t.udCoding()
-	udl := len(t.UD) // assume octets
-	switch alphabet {
-	case Alpha7Bit:
-		fillBits := 0
-		if dangling := len(udh) % 7; dangling != 0 {
-			fillBits = 7 - dangling
-		}
-		ud, err = gsm7.Pack7Bit(t.UD, fillBits)
+func (t *TPDU) encodeUserData(room int) (userDataLayout, error) {
+	var u userDataLayout
+	if t.keepsIgnoredUDH() {
+		u.header = len(t.ignoredUDH)
+	} else {
+		n, err := t.UDH.wireSize()
 		if err != nil {
-			return nil, NewEncodeError("sm", err)
+			return u, NewEncodeError("udh", err)
 		}
-		// 3GPP TS 23.040 Section 9.2.3.16: "If a TP-User-Data-Header field
-		// is present, then the TP-User-Data-Length value is the sum of the
-		// number of septets in the TP-User-Data-Header field (including any
-		// padding) and the number of septets in the TP-User-Data field which
-		// follows."
-		udl += (len(udh)*8 + fillBits) / 7
-		// With no septets to pack, the fill bits of the header still
-		// occupy an octet, which Pack7Bit does not provide.
-		if pad := (udl*7+7)/8 - len(udh) - len(ud); pad > 0 {
-			ud = append(ud, make([]byte, pad)...)
-		}
-	case AlphaUCS2:
-		if udl&0x01 == 0x01 {
-			return nil, NewEncodeError("sm", ErrOddUCS2Length)
-		}
-		fallthrough
-	case Alpha8Bit:
-		// udl is in octets
-		udl = udl + len(udh)
+		u.header = n
 	}
-	if len(udh)+len(ud) > room {
-		return nil, ErrOverlength
+	alpha := t.udCoding()
+	if err := checkMessage(t.UD, alpha); err != nil {
+		return u, err
 	}
-	b = make([]byte, 0, 1+len(udh)+len(ud))
-	b = append(b, byte(udl))
-	b = append(b, udh...)
-	b = append(b, ud...)
-	return b, nil
+	// TS 23.040 §§9.2.3.16 and 9.2.3.24 count padded header septets
+	// for GSM7, octets otherwise. Check the bound before packing.
+	if len(t.UD) > userDataCapacity(alpha, room, u.header) {
+		return u, ErrOverlength
+	}
+	u.t = t
+	u.udl = u.header + len(t.UD)
+	u.size = 1 + u.udl
+	if alpha == Alpha7Bit {
+		u.fill = (7 - u.header%7) % 7
+		u.udl = (u.header*8+u.fill)/7 + len(t.UD)
+		u.size = 1 + (u.udl*7+7)/8
+	}
+	return u, nil
+}
+
+func (u userDataLayout) appendTo(b []byte) []byte {
+	b = append(b, u.prefix[:u.fields]...)
+	t := u.t
+	if t == nil { // report without TP-UDL
+		return b
+	}
+	b = append(b, byte(u.udl))
+	if t.keepsIgnoredUDH() {
+		b = append(b, t.ignoredUDH...)
+	} else {
+		b = t.UDH.appendBinary(b, u.header)
+	}
+	if t.udCoding() == Alpha7Bit {
+		return septet.Append(b, t.UD, u.fill)
+	}
+	return append(b, t.UD...)
 }

@@ -337,9 +337,9 @@ func (t *TPDU) SetVP(vp ValidityPeriod) {
 	t.VP = vp
 }
 
-// SetUD sets the TPDU ud field and the corresponding bit of the PI.
+// SetUD copies the user data and sets the corresponding PI bit.
 func (t *TPDU) SetUD(ud UserData) {
-	t.UD = ud
+	t.UD = slices.Clone(ud)
 	if ud == nil {
 		t.PI &^= PiUDL
 	} else {
@@ -347,10 +347,14 @@ func (t *TPDU) SetUD(ud UserData) {
 	}
 }
 
-// SetUDH sets the User Data Header of the TPDU and the TP-UDHI flag.
+// SetUDH copies the User Data Header and sets the TP-UDHI flag.
 //
 // It replaces any UDH that was ignored when unmarshalling.
 func (t *TPDU) SetUDH(udh UserDataHeader) {
+	t.setOwnedUDH(udh.Clone())
+}
+
+func (t *TPDU) setOwnedUDH(udh UserDataHeader) {
 	t.UDH = udh
 	t.ignoredUDH = nil
 	if udh == nil {

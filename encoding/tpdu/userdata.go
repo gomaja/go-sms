@@ -108,22 +108,41 @@ func (udh UserDataHeader) MarshalBinary() ([]byte, error) {
 	if udh == nil {
 		return nil, nil
 	}
+	n, err := udh.wireSize()
+	if err != nil {
+		return nil, err
+	}
+	return udh.appendBinary(make([]byte, 0, n), n), nil
+}
+
+// wireSize validates every length before reserving space for the header.
+func (udh UserDataHeader) wireSize() (int, error) {
+	if udh == nil {
+		return 0, nil
+	}
+	size := 1
 	for _, ie := range udh {
 		if len(ie.Data) > maxLengthOctet {
-			return nil, NewEncodeError("ied", ErrOverlength)
+			return 0, NewEncodeError("ied", ErrOverlength)
 		}
+		size += ie.marshalledLen()
 	}
-	udhl := udh.UDHL()
-	if udhl > maxLengthOctet {
-		return nil, NewEncodeError("udhl", ErrOverlength)
+	if size-1 > maxLengthOctet {
+		return 0, NewEncodeError("udhl", ErrOverlength)
 	}
-	b := make([]byte, 0, udhl+1)
-	b = append(b, byte(udhl))
+	return size, nil
+}
+
+func (udh UserDataHeader) appendBinary(b []byte, size int) []byte {
+	if size == 0 {
+		return b
+	}
+	b = append(b, byte(size-1))
 	for _, ie := range udh {
 		b = append(b, ie.ID, byte(len(ie.Data)))
 		b = append(b, ie.Data...)
 	}
-	return b, nil
+	return b
 }
 
 // UnmarshalBinary reads the InformationElements from the binary User Data
@@ -157,7 +176,7 @@ func (udh *UserDataHeader) UnmarshalBinary(src []byte) (int, error) {
 // header (UDHL zero) is valid. An SMS-DELIVER-REPORT can carry up to 159
 // octets for RP-ACK and 158 for RP-ERROR (3GPP TS 23.040 Section 9.2.2.1a).
 // Without the enclosing TPDU this function enforces only the 159-octet
-// limit. The payload shares ud with its capacity limited to its length.
+// limit. The payload is copied with capacity limited to its length.
 // Both results are nil on error.
 func ParseUserDataAssumingHeader(ud []byte) (UserDataHeader, UserData, error) {
 	if len(ud) > maxDeliverReportUD {
@@ -172,7 +191,7 @@ func ParseUserDataAssumingHeader(ud []byte) (UserDataHeader, UserData, error) {
 		// UnmarshalBinary ignored a malformed UDH (3GPP TS 23.040 Section 9.2.3.24).
 		return nil, nil, NewDecodeError("udh", 0, ErrInvalid)
 	}
-	return h, ud[n:len(ud):len(ud)], nil
+	return h, slices.Clip(slices.Clone(ud[n:])), nil
 }
 
 func (udh *UserDataHeader) unmarshalBinary(src []byte, r *decodeRecorder) (int, error) {
@@ -187,26 +206,40 @@ func (udh *UserDataHeader) unmarshalBinary(src []byte, r *decodeRecorder) (int, 
 		return ri, NewDecodeError("ie", ri, ErrUnderflow)
 	}
 	end := min(udhl, len(src))
-	ies := UserDataHeader{}
+	// Validate the lengths before allocating. A malformed final IE discards
+	// the entire header (TS 23.040 §9.2.3.24). Inspect keeps a short prefix.
+	count := 0
 	for ri < end {
-		var ie InformationElement
-		n, err := ie.UnmarshalBinary(src[ri:end])
-		if err != nil {
+		if ri+2 > end || ri+2+int(src[ri+1]) > end {
 			if short {
 				break
 			}
-			// Identify the final IE by index, and the first missing octet
-			// within the advertised header, not the start of its data.
 			if r != nil {
-				de := err.(DecodeError)
-				r.note(fmt.Sprintf("ie[%d].%s", len(ies), de.Field), end, de.Err)
+				field := "ied"
+				if ri+2 > end {
+					field = "iedl"
+				}
+				r.note(fmt.Sprintf("ie[%d].%s", count, field), end, ErrUnderflow)
 			}
-			// too few or too many octets in the final IE
 			*udh = UserDataHeader{}
 			return udhl, nil
 		}
-		ri += n
-		ies = append(ies, ie)
+		ri += 2 + int(src[ri+1])
+		count++
+	}
+	ies := make(UserDataHeader, count)
+	data := make([]byte, ri-1-2*count)
+	ri = 1
+	for i := range ies {
+		ies[i].ID = src[ri]
+		n := int(src[ri+1])
+		ri += 2
+		if n > 0 {
+			copy(data[:n], src[ri:ri+n])
+			ies[i].Data = data[:n:n]
+			data = data[n:]
+			ri += n
+		}
 	}
 	*udh = ies
 	if short {
@@ -215,23 +248,26 @@ func (udh *UserDataHeader) unmarshalBinary(src []byte, r *decodeRecorder) (int, 
 	return udhl, nil
 }
 
-// IE returns the last instance of the IE with the given id in the UDH.
+// IE returns a copy of the last instance of the IE with the given id in the UDH.
 //
 // If no such IE is found then the function returns false.
 func (udh UserDataHeader) IE(id byte) (InformationElement, bool) {
 	for i := len(udh) - 1; i >= 0; i-- {
 		if udh[i].ID == id {
-			return udh[i], true
+			ie := udh[i]
+			ie.Data = slices.Clone(ie.Data)
+			return ie, true
 		}
 	}
 	return InformationElement{}, false
 }
 
-// IEs returns all instances of the IEs with the given id in the UDH.
+// IEs returns copies of all instances of the IEs with the given id in the UDH.
 func (udh UserDataHeader) IEs(id byte) []InformationElement {
 	ies := []InformationElement(nil)
 	for _, ie := range udh {
 		if ie.ID == id {
+			ie.Data = slices.Clone(ie.Data)
 			ies = append(ies, ie)
 		}
 	}
@@ -283,6 +319,9 @@ type ConcatInfo struct {
 // from one without any.
 func (udh UserDataHeader) ConcatInfo() (ci ConcatInfo, ok bool) {
 	for i := len(udh) - 1; i >= 0; i-- {
+		if udh[i].ID != IEIConcat8Bit && udh[i].ID != IEIConcat16Bit {
+			continue
+		}
 		if ci, err := udh[i].ConcatInfo(); err == nil && ci.Valid() {
 			return ci, true
 		}
@@ -371,7 +410,7 @@ type UDDecodeOption interface {
 
 // DecodeUserData returns the message in TPDU UD. UCS2 is decoded with
 // ucs2.Decode and returned as UTF-8, with that function's surrogate handling
-// and errors. 8-bit data is returned unchanged, sharing the input slice:
+// and errors. 8-bit data is copied unchanged.
 // 3GPP TS 23.038 Section 6.2.2 states "8 bit data is user defined".
 // GSM7, and any other alphabet value, is decoded as described below.
 //
@@ -389,7 +428,7 @@ func DecodeUserData(ud UserData, udh UserDataHeader, alpha Alphabet, options ...
 		m, err := ucs2.Decode(ud)
 		return []byte(string(m)), err
 	case Alpha8Bit:
-		return ud, nil
+		return slices.Clone(ud), nil
 	default:
 		d := udh.decoder(options)
 		return d.Decode(ud)
@@ -397,7 +436,7 @@ func DecodeUserData(ud UserData, udh UserDataHeader, alpha Alphabet, options ...
 }
 
 // DecodeUserDataReport decodes the same unpacked data as DecodeUserData.
-// Replacement offsets index ud. Binary data shares ud and has no replacements.
+// Replacement offsets index ud. Binary data is copied and has no replacements.
 // For UCS2 the decoded prefix and any replacements accompany the error from
 // ucs2.DecodeReport, including a final high surrogate awaiting another segment.
 func DecodeUserDataReport(ud UserData, udh UserDataHeader, alpha Alphabet, options ...UDDecodeOption) ([]byte, []gsm7.Replacement, []ucs2.Replacement, error) {
@@ -406,7 +445,7 @@ func DecodeUserDataReport(ud UserData, udh UserDataHeader, alpha Alphabet, optio
 		m, replacements, err := ucs2.DecodeReport(ud)
 		return []byte(string(m)), nil, replacements, err
 	case Alpha8Bit:
-		return ud, nil, nil, nil
+		return slices.Clone(ud), nil, nil, nil
 	default:
 		d := udh.decoder(options)
 		m, replacements, err := d.DecodeReport(ud)

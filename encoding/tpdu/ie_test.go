@@ -276,13 +276,13 @@ func TestUserDataHeaderSections(t *testing.T) {
 	}
 }
 
-func TestUserDataHeaderSectionsShareMemory(t *testing.T) {
+func TestUserDataHeaderSectionsOwnMemory(t *testing.T) {
 	header := tpdu.UserDataHeader{{ID: 9, Data: []byte{42}}, {ID: 7, Data: []byte{1}}, {ID: 10, Data: []byte{43}}}
 	sections := header.Sections()
 	sections[0].Elements[0].ID = 11
 	sections[1].Elements[0].Data[0] = 44
-	assert.Equal(t, byte(11), header[0].ID)
-	assert.Equal(t, byte(44), header[2].Data[0])
+	assert.Equal(t, byte(9), header[0].ID)
+	assert.Equal(t, byte(43), header[2].Data[0])
 	// Appending to a section must not overwrite the following source indicator.
 	sections[0].Elements = append(sections[0].Elements, tpdu.InformationElement{ID: 12})
 	assert.Equal(t, byte(7), header[1].ID)

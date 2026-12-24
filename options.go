@@ -42,9 +42,9 @@ type substituteOption func(rune) rune
 
 func (o substituteOption) ApplyEncoderOption(e *Encoder) { e.sub = o }
 
-// WithTemplate specifies the TPDU to be used as the template for encoding.
+// WithTemplate takes a snapshot of the TPDU to use as the encoding template.
 func WithTemplate(t tpdu.TPDU) EncoderOption {
-	return tpduTemplate{t}
+	return tpduTemplate{t.Clone()}
 }
 
 type tpduTemplate struct {

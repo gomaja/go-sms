@@ -61,7 +61,7 @@ func TestSplitUserData(t *testing.T) {
 			offset := 0
 			for _, c := range chunks {
 				assert.Equal(t, len(c), cap(c))
-				assert.Same(t, &ud[offset], &c[0])
+				assert.NotSame(t, &ud[offset], &c[0])
 				offset += len(c)
 				appended := append(c, 0xee)
 				assert.Equal(t, byte(0xee), appended[len(c)])
@@ -152,7 +152,7 @@ func TestSegmentSingleCapacity(t *testing.T) {
 			pdus, err := tmpl.Segment(msg)
 			require.NoError(t, err)
 			require.Len(t, pdus, 1)
-			assert.Same(t, &msg[0], &pdus[0].UD[0])
+			assert.NotSame(t, &msg[0], &pdus[0].UD[0])
 			assert.Equal(t, len(msg), cap(pdus[0].UD))
 			appended := append(pdus[0].UD, 0xee)
 			assert.Equal(t, byte(0xee), appended[len(msg)])
@@ -229,7 +229,7 @@ func FuzzSplitUserData(f *testing.F) {
 			}
 			require.LessOrEqual(t, len(c), maxSize)
 			require.Equal(t, len(c), cap(c))
-			require.Same(t, &ud[offset], &c[0])
+			require.NotSame(t, &ud[offset], &c[0])
 			offset += len(c)
 			if coding == tpdu.Alpha7Bit {
 				require.True(t, boundaries[offset])

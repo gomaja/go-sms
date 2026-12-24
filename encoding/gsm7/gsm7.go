@@ -89,6 +89,9 @@ func NewDecoder(options ...DecoderOption) Decoder {
 
 // NewEncoder returns a new GSM7 encoder which uses the default character set.
 func NewEncoder(options ...EncoderOption) Encoder {
+	if len(options) == 0 {
+		return Encoder{set: encoders.get(charset.Default), ext: extEncoders.get(charset.Default)}
+	}
 	e := Encoder{}
 	for _, option := range options {
 		option.applyEncoderOption(&e)
