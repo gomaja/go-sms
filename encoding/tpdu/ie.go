@@ -81,6 +81,9 @@ func (ie InformationElement) PortAddress() (PortAddress, error) {
 // remains the caller's responsibility.
 func (udh UserDataHeader) PortAddress() (PortAddress, bool) {
 	for i := len(udh) - 1; i >= 0; i-- {
+		if udh[i].ID != IEIPort8Bit && udh[i].ID != IEIPort16Bit {
+			continue
+		}
 		if p, err := udh[i].PortAddress(); err == nil && p.Valid() {
 			return p, true
 		}
@@ -329,9 +332,7 @@ type UDHSection struct {
 // decodes starts a section, even if its source is undefined or its content
 // is empty. Indicators with the wrong length remain among the elements.
 // A header without indicators forms one section; an empty header gives nil.
-// The sections' Elements slices and their Data share memory with the header.
-// Each slice's capacity is limited to its length, so appending does not
-// overwrite the next source indicator. Empty sections have nil Elements.
+// Each section owns a copy of its elements and their data.
 func (udh UserDataHeader) Sections() []UDHSection {
 	var sections []UDHSection
 	var source UDHSource
@@ -339,7 +340,7 @@ func (udh UserDataHeader) Sections() []UDHSection {
 	appendSection := func(end int) {
 		section := UDHSection{Source: source}
 		if start < end {
-			section.Elements = udh[start:end:end]
+			section.Elements = udh[start:end].Clone()
 		}
 		sections = append(sections, section)
 	}

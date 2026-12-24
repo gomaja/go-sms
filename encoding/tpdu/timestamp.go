@@ -3,6 +3,7 @@
 package tpdu
 
 import (
+	"sync"
 	"time"
 
 	"github.com/gomaja/go-sms/encoding/bcd"
@@ -43,14 +44,18 @@ func (t Timestamp) String() string {
 // number of quarter hours from -79 to 79, as these cannot be represented.
 // Fractions of a second are dropped.
 func (t *Timestamp) MarshalBinary() ([]byte, error) {
-	if t.hasRaw && sameTime(t.Time, decodeTimestamp(t.raw)) {
-		return append([]byte(nil), t.raw[:]...), nil
-	}
-	dst, err := encodeTimestamp(t.Time)
+	dst, err := t.octets()
 	if err != nil {
 		return nil, err
 	}
 	return dst[:], nil
+}
+
+func (t *Timestamp) octets() ([7]byte, error) {
+	if t.hasRaw && sameTime(t.Time, decodeTimestamp(t.raw)) {
+		return t.raw, nil
+	}
+	return encodeTimestamp(t.Time)
 }
 
 // UnmarshalBinary decodes the SCTS timestamp from binary.
@@ -116,8 +121,14 @@ func semiOctetDigits(b byte) int {
 	return tens*10 + units
 }
 
-// decodeTimestamp returns the time represented by the SCTS octets, or the zero
-// time if they do not form a valid date and time.
+// TS 23.040 §9.2.3.11 leaves three bits for the tens digit of the
+// signed quarter-hour offset. Reuse an immutable location per offset.
+var sctsZones [159]struct {
+	once sync.Once
+	loc  *time.Location
+}
+
+// decodeTimestamp returns the zero time for invalid dates and times.
 func decodeTimestamp(src [7]byte) time.Time {
 	var f [6]int
 	for i := range f {
@@ -141,8 +152,9 @@ func decodeTimestamp(src [7]byte) time.Time {
 	}
 	loc := time.UTC
 	if tz != 0 {
-		tzoffset := tz * 15 * 60 // seconds east of UTC
-		loc = time.FixedZone("SCTS", tzoffset)
+		zone := &sctsZones[tz+79]
+		zone.once.Do(func() { zone.loc = time.FixedZone("SCTS", tz*15*60) })
+		loc = zone.loc
 	}
 	return time.Date(year, mon, day, hour, min, sec, 0, loc)
 }

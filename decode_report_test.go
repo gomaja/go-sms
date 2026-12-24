@@ -40,7 +40,7 @@ func TestDecodeUserDataReport(t *testing.T) {
 	raw := tpdu.UserData{0xff}
 	msg, g, u, err := tpdu.DecodeUserDataReport(raw, h, tpdu.Alpha8Bit)
 	require.NoError(t, err)
-	require.Same(t, &raw[0], &msg[0])
+	require.NotSame(t, &raw[0], &msg[0])
 	require.Nil(t, g)
 	require.Nil(t, u)
 	for _, tail := range [][]byte{{0xd8, 1}, {0x42}} {

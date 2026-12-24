@@ -387,7 +387,7 @@ func TestParseUserDataAssumingHeader(t *testing.T) {
 	}, h)
 	require.Equal(t, tpdu.UserData{0xde, 0xad}, data)
 	assert.Equal(t, 2, cap(data))
-	assert.Same(t, &buf[8], &data[0])
+	assert.NotSame(t, &buf[8], &data[0])
 	assert.Equal(t, tpdu.UserData{0xde, 0xad, 0}, append(data, 0))
 	assert.Equal(t, byte(0xff), buf[10])
 }

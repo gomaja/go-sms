@@ -73,7 +73,7 @@ func TestSplitUserDataWithLimits(t *testing.T) {
 			for i, c := range chunks {
 				require.Equal(t, tc.want[i], string(c))
 				require.Equal(t, len(c), cap(c))
-				require.Same(t, &ud[0], &c[0])
+				require.NotSame(t, &ud[0], &c[0])
 				ud = ud[len(c):]
 			}
 			require.Empty(t, ud)
@@ -243,7 +243,7 @@ func FuzzSplitUserDataWithLimits(f *testing.F) {
 		}
 		limit := first
 		for _, part := range parts {
-			if len(part) == 0 || len(part) > limit || len(part) != cap(part) || &part[0] != &ud[0] {
+			if len(part) == 0 || len(part) > limit || len(part) != cap(part) || &part[0] == &ud[0] || !bytes.Equal(part, ud[:len(part)]) {
 				t.Fatal("wrong chunk size or storage")
 			}
 			ud = ud[len(part):]

@@ -191,8 +191,8 @@ func (e *Encoder) defaultCounters() {
 // Header IEs require segment-specific construction, so Encode accepts them
 // only for single messages. Other IEs, such as port addressing, are repeated.
 // A template must have no concatenation IE and any Command or Response
-// Packet IE requires empty IE data and 8-bit coding. Replace ignored headers
-// before splitting.
+// Packet IE requires 8-bit coding. All Toolkit security IEs require empty
+// data (TS 23.040 §9.2.3.24.7). Replace ignored headers before splitting.
 //
 // The errors of tpdu.TPDU.Segment are returned too, and can be matched with
 // errors.Is or errors.As: tpdu.ErrOddUCS2Length for a UCS2 message of odd length,
@@ -261,13 +261,6 @@ func (e *Encoder) encode(msg []byte) ([]tpdu.TPDU, EncodeDiagnostics, error) {
 	if err != nil {
 		return nil, EncodeDiagnostics{}, err
 	}
-	// Segment owns the template fields and caps each disjoint UD at its
-	// length. Only raw message data still belongs to the caller.
-	if raw {
-		for i := range pdus {
-			pdus[i].UD = slices.Clone(pdus[i].UD)
-		}
-	}
 	return pdus, report, nil
 }
 
@@ -308,21 +301,19 @@ func (e *Encoder) encodeText(msg []byte, report *EncodeDiagnostics) ([]byte, err
 //
 // The other IEs of the template, such as application port addressing, are
 // kept in order, and the national language IEs follow them. The result is a
-// new slice, so the template is not changed. If no IE remains then the
-// result is nil, unless the template UDH was empty but not nil and had no IE
-// to remove, as that is then unchanged.
+// separate slice when changed. Removing the last IE yields nil. A template
+// that was empty but non-nil retains its empty header when no language IE
+// is needed.
 func withNationalLanguage(udh, nl tpdu.UserDataHeader) (tpdu.UserDataHeader, bool) {
-	if len(nl) == 0 {
-		_, locking := udh.IE(tpdu.IEINationalLanguageLockingShift)
-		_, shift := udh.IE(tpdu.IEINationalLanguageSingleShift)
-		if !locking && !shift {
-			return udh, false
-		}
+	if len(udh) == 0 && len(nl) != 0 {
+		return nl, true // SetUDH copies the selected tables
+	}
+	if len(nl) == 0 && !slices.ContainsFunc(udh, isLanguageIE) {
+		return udh, false
 	}
 	h := make(tpdu.UserDataHeader, 0, len(udh)+len(nl))
 	for _, ie := range udh {
-		if ie.ID != tpdu.IEINationalLanguageLockingShift &&
-			ie.ID != tpdu.IEINationalLanguageSingleShift {
+		if !isLanguageIE(ie) {
 			h = append(h, ie)
 		}
 	}
@@ -331,6 +322,10 @@ func withNationalLanguage(udh, nl tpdu.UserDataHeader) (tpdu.UserDataHeader, boo
 		return nil, true
 	}
 	return h, true
+}
+
+func isLanguageIE(ie tpdu.InformationElement) bool {
+	return ie.ID == tpdu.IEINationalLanguageLockingShift || ie.ID == tpdu.IEINationalLanguageSingleShift
 }
 
 // Counter is an implementation of the tpdu.Counter interface, which is safe

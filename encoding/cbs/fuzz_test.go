@@ -91,3 +91,40 @@ func FuzzDecodeUSSD(f *testing.F) {
 		t.Fatalf("DCS %02x round trip = %q, want %q (in=%x out=%x)", value, back, text, b, out)
 	})
 }
+
+func FuzzEncodeUSSD(f *testing.F) {
+	for _, v := range ussdVectors {
+		f.Add(byte(v.dcs), v.text, v.lang)
+	}
+	f.Fuzz(func(t *testing.T, code byte, text, lang string) {
+		d := cbs.DCS(code)
+		b, err := d.EncodeUSSD(text, lang)
+		if err != nil {
+			if b != nil {
+				t.Fatal("partial output on error")
+			}
+			return
+		}
+		body, language, err := d.DecodeUSSD(b)
+		if err != nil || lang != language {
+			t.Fatalf("language %q: %q, %v", lang, language, err)
+		}
+		// TS 23.038 §6.1.2.3.1 doubles a wanted terminal CR when aligned.
+		if d.Charset() == cbs.CharsetGSM7 && strings.HasSuffix(text, "\r") {
+			s := text
+			if lang != "" {
+				s = lang + "\r" + text
+			}
+			u, err := gsm7.Encode([]byte(s))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(u)%8 == 0 {
+				text += "\r"
+			}
+		}
+		if body != text {
+			t.Fatalf("USSD %02x: %q, want %q", code, body, text)
+		}
+	})
+}

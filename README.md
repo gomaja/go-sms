@@ -1,6 +1,6 @@
 # go-sms
 
-A Go library for encoding and decoding SMS TPDUs.
+A Go library for encoding and decoding SMS TPDUs, RPDUs and CPDUs.
 
 [![go.dev reference](https://img.shields.io/badge/go.dev-reference-007d9c?logo=go&logoColor=white&style=flat-square)](https://pkg.go.dev/github.com/gomaja/go-sms)
 [![Go Report Card](https://goreportcard.com/badge/github.com/gomaja/go-sms)](https://goreportcard.com/report/github.com/gomaja/go-sms)
@@ -54,11 +54,15 @@ The TPDU and alphabet codecs target **3GPP TS 23.040 V20.1.0** and
   only. Emergency service selection and routing belong to the network
   (TS 23.040 §§9.1.2.5 and 9.2.3.8).
 - `encoding/cbs` covers the CBS Data Coding Scheme and USSD text helpers,
-  including language indications (TS 23.038 §5 and TS 29.002 V19.1.0
-  §17.7.4). The caller enforces USSD length limits.
+  including language indications (TS 23.041 V20.1.0 §9.4.1.2.3,
+  TS 23.038 §5 and TS 29.002 V19.1.0 §17.7.4). The caller enforces
+  USSD length limits.
+- `encoding/rpdu` and `encoding/cpdu` implement the relay and connection
+  protocol message formats in **3GPP TS 24.011 V20.1.0** §§7–8. The caller
+  manages transaction state, retransmissions and timers.
 
 The library excludes TS 23.042 compression, full EMS authoring, TS 23.041
-CBS pages, TS 24.011 RP/CP transport, TS 24.341 SMS over IP and RFC 5724
+CBS pages, TS 24.341 SMS over IP and RFC 5724
 `sms:` URIs. The high-level encoder and decoder return
 `sms.ErrCompressedUserData` for compressed TP-UD.
 
@@ -195,12 +199,23 @@ corresponding type. Submit and deliver reports default to RP-ACK. For
 RP-ERROR, pass `tpdu.RPError` and set `FCS`. Use `TPDU.Clone()` for an
 independent copy, including header values and retained wire data.
 
-SIM/USIM Toolkit security header identifiers span `0x70`–`0x7f`. Command
-Packet (`0x70`) and Response Packet (`0x71`) IEs have empty data and require
-uncompressed 8-bit coding in `sms.Encode` and `TPDU.Segment` (TS 31.115 §4.1).
+`sms.WithTemplate` takes a snapshot when the option is created. `SetUD` and
+`SetUDH` copy their arguments. The header accessors `IE`, `IEs` and `Sections`
+also return copies. Direct assignments to exported slice fields still
+follow ordinary Go slice semantics.
+
+All SIM/USIM Toolkit security IEs (`0x70`–`0x7f`) have zero data length
+(TS 23.040 §9.2.3.24.7). Command Packet (`0x70`) and Response Packet
+(`0x71`) require uncompressed 8-bit data for automatic segmentation
+(TS 31.115 §4.1). For SMS-PP data download to a USIM, use TP-PID `0x7f`
+and a class 2 DCS such as `tpdu.DcsUSIMDataDownload` (`0xf6`) with a
+Command Packet header (TS 31.111 §7.1.1.1). The payload after the UDH
+is opaque to this library. The application handles the secured packet
+and the APDUs (ETSI TS 102 225 §5 and TS 102 226 §5).
+
 When the application expects a UICC Response Packet despite a clear TP-UDHI, pass
 the complete TP-UD starting at TP-UDHL to `tpdu.ParseUserDataAssumingHeader`.
-It validates the header and returns the payload as a slice of the input.
+It validates the header and returns an independent copy of the payload.
 The caller identifies and processes the packet (TS 31.115 §§4.1–4.5).
 
 For multipart SMS-SUBMIT and SMS-DELIVER, `TPDU.Segment` adds the
@@ -215,7 +230,25 @@ For manual segmentation, `UserDataHeader.ContinuationHeader()` copies the
 template without first-segment-only IEs. Allow for the concatenation IE
 in both capacities. `tpdu.SplitUserDataWithLimits(ud, alpha, first, next)`
 uses unpacked septets for GSM7 and octets otherwise. It keeps escapes and
-surrogate pairs intact. The returned chunks share the input buffer.
+surrogate pairs intact. Both the split helpers and `TPDU.Segment` copy
+the input and limit each chunk’s capacity to its length.
+
+### Relay and connection protocol messages
+
+Decode a CP frame with `cpdu.CPDU.UnmarshalBinary`. For CP-DATA, pass
+`UserData` to `rpdu.RPDU.UnmarshalBinary`. RP-DATA carries a TPDU.
+RP-ACK and RP-ERROR can carry an optional report in IE `0x41`. Pass
+those bytes to `sms.Unmarshal`, using `sms.AsMO` for MS-to-network
+messages and `sms.AsRPError` for a report in RP-ERROR. CP-ACK, CP-ERROR
+and RP-SMMA have no inner message.
+
+Use `MarshalBinary` at each layer in reverse order when sending. Supply
+the service centre address as a type-of-address octet and packed digits
+in `Destination` for RP-DATA MO or `Originator` for RP-DATA MT.
+The decoder accepts both addresses together under TS 24.011 §7.3.1.
+It checks declared lengths, ignores extensions beyond defined type 4
+field widths and skips unknown optional IEs (TS 24.011 §9.1 and
+TS 24.007 §§11.2.4–5 and 11.4.2).
 
 ### Unmarshal
 
@@ -255,8 +288,10 @@ zero in each original UD, counting unpacked GSM7 septets or UCS2 bytes.
 `SplitSurrogates` records both locations of a pair spanning segments.
 Empty UCS2 segments preserve a pending high surrogate. An unpaired high
 surrogate is attributed to its original segment. For a single unpacked UD,
-`tpdu.DecodeUserDataReport` exposes the underlying codec diagnostics. `tpdu.EncodeUserDataReport` provides
-the corresponding encoder diagnostics before segmentation.
+`tpdu.DecodeUserDataReport` exposes the underlying codec diagnostics.
+Both `tpdu.DecodeUserData` and `tpdu.DecodeUserDataReport` copy binary
+data. `tpdu.EncodeUserDataReport` provides the corresponding encoder
+diagnostics before segmentation.
 
 ```go
 func decodeWithReport(parts []*tpdu.TPDU) ([]byte, sms.DecodeDiagnostics, error) {
@@ -268,9 +303,10 @@ func decodeWithReport(parts []*tpdu.TPDU) ([]byte, sms.DecodeDiagnostics, error)
 
 The segments of concatenated messages must be collected before they can be
 decoded. The Collector collects received segments and returns the complete set
-once the final segment is received. It keeps apart the segments of messages
-from different originators, as 3GPP TS 23.040 Section 9.2.3.24.1 requires,
-which, for an SMS-DELIVER, is its TP-OA:
+once the final segment is received. It separates originators and checks
+that the application port pair and addressing width agree across segments
+(TS 23.040 §§9.2.3.24.1, 9.2.3.24.3–4 and 9.2.3.24.8). Reserved port values
+are ignored. For SMS-DELIVER the originator is the TP-OA.
 
 ```go
 func collect(bintpdus <-chan []byte) {
@@ -613,6 +649,8 @@ or SMS-SUBMIT-REPORT carried by an RP-ERROR, which has a TP-FCS, with -e.
 ## Subpackages
 
 The [tpdu](encoding/tpdu) package [![go.dev reference](https://img.shields.io/badge/go.dev-reference-007d9c?logo=go&logoColor=white&style=flat-square)](https://pkg.go.dev/github.com/gomaja/go-sms/encoding/tpdu) provides the core TPDU types and conversions to and from their binary form.
+
+The [rpdu](encoding/rpdu) and [cpdu](encoding/cpdu) packages encode and decode relay and connection protocol messages.
 
 The [pdumode](encoding/pdumode) package [![go.dev reference](https://img.shields.io/badge/go.dev-reference-007d9c?logo=go&logoColor=white&style=flat-square)](https://pkg.go.dev/github.com/gomaja/go-sms/encoding/pdumode) provides encoding and decoding of PDUs exchanged with GSM modems in PDU mode.
 

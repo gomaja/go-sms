@@ -63,7 +63,7 @@ type UDHOption struct {
 // ApplyTPDUOption applies a copy of the UDH to the TPDU, and sets the TP-UDHI
 // to match, as SetUDH does.
 func (o UDHOption) ApplyTPDUOption(t *TPDU) error {
-	t.SetUDH(o.udh.Clone())
+	t.SetUDH(o.udh)
 	return nil
 }
 

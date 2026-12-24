@@ -113,6 +113,8 @@ func TestSegmentUnsafeTemplates(t *testing.T) {
 		{8, []byte{0, 1, 2, 1}, tpdu.ErrPresegmentedHeader},
 		{0x70, []byte{1}, tpdu.ErrInvalid},
 		{0x71, []byte{2}, tpdu.ErrInvalid},
+		{0x72, []byte{1}, tpdu.ErrInvalid},
+		{0x7f, []byte{1}, tpdu.ErrInvalid},
 	} {
 		t.Run(fmt.Sprintf("%02x/%x", tc.id, tc.data), func(t *testing.T) {
 			h := tpdu.UserDataHeader{{ID: 0x80}, {ID: tc.id, Data: tc.data}}
@@ -259,7 +261,7 @@ func FuzzSegmentHeaders(f *testing.F) {
 		switch {
 		case id == 0 || id == 8:
 			cause = tpdu.ErrPresegmentedHeader
-		case (id == 0x70 || id == 0x71) && len(data) > 0:
+		case id >= 0x70 && id <= 0x7f && len(data) > 0:
 			cause = tpdu.ErrInvalid
 		case multi && (id == 0x20 || id >= 0x0a && id <= 0x1a):
 			cause = tpdu.ErrSegmentSpecificHeader
